@@ -572,10 +572,16 @@ describe('un raisonnement qui ne conclut jamais', () => {
   });
 
   /** GLM 5.3 et 5.4 ne savent pas couper leur raisonnement : `low` est leur plancher. */
-  it('rejoue GLM-5.4 en « low », faute de pouvoir couper son raisonnement', async () => {
+  it.each([
+    ['glm-5.4:cloud', 'max'],
+    // « off » n'y coupe rien : la passe doit garder son filet.
+    ['glm-5.4:cloud', 'off'],
+    ['z-ai/glm-5.3', 'high'],
+    ['glm-5.5:cloud', 'max'],
+  ])('rejoue %s (%s) en « low », faute de pouvoir couper son raisonnement', async (model, think) => {
     queue.push({ status: 200, body: thinkingOnly('sans fin') });
     queue.push({ status: 200, body: ok('## Trouvailles') });
-    const result = await call({ model: 'glm-5.4:cloud', think: 'max' });
+    const result = await call({ model, think });
     expect(lastBody.think).toBe('low');
     expect(result.think).toBe('low');
   });

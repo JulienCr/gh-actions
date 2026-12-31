@@ -178,7 +178,14 @@ const rejectsThinkingValue = (body: string) => /invalid (think|reasoning_effort)
  * (catalogue ollama.com/v1/models, 31 décembre 2026), sans `none`. Lui envoyer
  * `false` ne couperait rien, et rejouerait au mieux la panne qu'on répare.
  */
-const leastThinking = (model: string) => (/^glm-5\.[34]\b/i.test(model) ? 'low' : 'false');
+const leastThinking = (model: string) =>
+  // Ancré sur un début de nom, namespace éventuel compris (`z-ai/glm-5.4`), et
+  // ouvert aux versions suivantes : la famille a pris ce pli à partir de 5.3.
+  /(^|\/)glm-(5\.([3-9]|\d{2})|[6-9]|\d{2})(?!\d)/i.test(model) ? 'low' : 'false';
+
+/** Rejouer à ce niveau renverrait-il la même requête ? */
+const alreadyLeast = (think: string, least: string) =>
+  least === 'false' ? wantsNoThinking(think) : think.trim().toLowerCase() === least;
 
 /**
  * La reprise et les replis, communs aux providers.
@@ -199,12 +206,7 @@ export async function withRetries(
     // de raisonnement rejoue alors à son défaut, qui est de raisonner. Rien à
     // rejouer, en revanche, pour qui l'avait déjà coupé.
     const least = leastThinking(request.model);
-    if (
-      error.reasoningExhausted &&
-      request.think &&
-      !wantsNoThinking(request.think) &&
-      request.think.trim().toLowerCase() !== least
-    ) {
+    if (error.reasoningExhausted && request.think && !alreadyLeast(request.think, least)) {
       return replay(attempt, request, 'reasoning-exhausted', least, error.message);
     }
     if (error.thinkingRejected && request.think) {

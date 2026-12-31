@@ -135,7 +135,7 @@ Seul `pr` est obligatoire.
 | `<passe>-thinking` | `''` | Raisonnement d'une passe. Écrit ici, il **échappe au cran** d'`effort`. |
 | `effort` | `balanced` | Ampleur des coupes dans ce qui est envoyé : `full`, `balanced`, `lean`. Voir ci-dessous. |
 | `passes` | `''` | Passes à lancer (`regression`, `doctrine`, `data`), une par ligne. Vide : `effort` décide. |
-| `thinking` | `max` | Effort de raisonnement des trois passes : `low`, `medium`, `high`, `max`, `off`. Un modèle qui refuse est relancé sans. |
+| `thinking` | `max` | Effort de raisonnement des trois passes : `low`, `medium`, `high`, `max`, `off`. Un modèle qui refuse est relancé sans, un niveau refusé au défaut du modèle. ⚠️ `off` ne coupe rien sur GLM 5.3 et suivants, dont le minimum est `low`. |
 | `merge-thinking` | `low` | Idem pour la fusion, qui trie sans avoir le code sous les yeux. `high` quand le mix est écarté. |
 | `temperature` | `1` | **Ne pas mettre 0** : voir ci-dessous. |
 | `seed` | `1` | Graine, pour que deux lectures du même diff se ressemblent. `off` rend sa variance au modèle. |

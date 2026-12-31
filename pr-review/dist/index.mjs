@@ -594,14 +594,19 @@ function describeCause(error) {
 }
 var redact = (text) => text.replace(/\/\/[^/\s@]+@/g, "//***@");
 var rejectsThinkingValue = (body) => /invalid (think|reasoning_effort) value/i.test(body);
-var leastThinking = (model) => /^glm-5\.[34]\b/i.test(model) ? "low" : "false";
+var leastThinking = (model) => (
+  // Ancré sur un début de nom, namespace éventuel compris (`z-ai/glm-5.4`), et
+  // ouvert aux versions suivantes : la famille a pris ce pli à partir de 5.3.
+  /(^|\/)glm-(5\.([3-9]|\d{2})|[6-9]|\d{2})(?!\d)/i.test(model) ? "low" : "false"
+);
+var alreadyLeast = (think, least) => least === "false" ? wantsNoThinking(think) : think.trim().toLowerCase() === least;
 async function withRetries(attempt2, request) {
   try {
     return await played(attempt2, request);
   } catch (error) {
     if (!(error instanceof LlmError)) throw error;
     const least = leastThinking(request.model);
-    if (error.reasoningExhausted && request.think && !wantsNoThinking(request.think) && request.think.trim().toLowerCase() !== least) {
+    if (error.reasoningExhausted && request.think && !alreadyLeast(request.think, least)) {
       return replay(attempt2, request, "reasoning-exhausted", least, error.message);
     }
     if (error.thinkingRejected && request.think) {
