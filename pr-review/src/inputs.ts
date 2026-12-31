@@ -76,7 +76,7 @@ export const DEFAULT_DOCTRINE: readonly string[] = [
 export const DEFAULTS = {
   /** Provider des passes qui n'en désignent pas d'autre. */
   provider: 'ollama',
-  model: 'glm-5.2:cloud',
+  model: 'glm-5.4:cloud',
   maxFindings: 20,
   budgetChars: 500_000,
   perFileChars: 80_000,
@@ -171,20 +171,23 @@ export interface PassConfig {
 /**
  * The cheap model, under the name each provider gives it.
  *
- * Both routes serve DeepSeek-V4.1-Flash. Ollama Cloud bills it per token,
- * same as `glm-5.2:cloud`, so the move pays off on price alone. DeepSeek
+ * Both routes serve DeepSeek-V4.1-Flash-1214. The Ollama tag is dated on
+ * purpose: `deepseek-v4.1-flash:cloud` still points at an older snapshot, while
+ * DeepSeek's own `deepseek-flash` follows the latest. Ollama Cloud bills it per
+ * token, same as `glm-5.4:cloud`, so the move pays off on price alone. DeepSeek
  * bills it per token too, and adds prefix caching that makes the context
  * shared by the doctrine and data passes nearly free.
  */
 const CHEAP_MODEL: Record<string, string> = {
-  ollama: 'deepseek-v4.1-flash:cloud',
+  ollama: 'deepseek-v4.1-flash:1214-cloud',
   deepseek: 'deepseek-flash',
 };
 
 /**
  * The recommended mix: three calls out of four leave the flagship model.
  *
- * Regression stays put: GLM-5.2's value there is only observed. Data keeps
+ * Regression stays on GLM: its value there was observed with GLM-5.2, and
+ * GLM-5.4 has not been measured yet. Data keeps
  * `high`; escalation path is `data-model: deepseek-v4-pro`, still distinct.
  * Merge sorts bullets with no code in view, so `low`. Doctrine runs without
  * reasoning (`false`): `high` exhausted its output budget in 9/10 measured

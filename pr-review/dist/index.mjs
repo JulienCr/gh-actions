@@ -594,13 +594,20 @@ function describeCause(error) {
 }
 var redact = (text) => text.replace(/\/\/[^/\s@]+@/g, "//***@");
 var rejectsThinkingValue = (body) => /invalid (think|reasoning_effort) value/i.test(body);
+var leastThinking = (model) => (
+  // Ancré sur un début de nom, namespace éventuel compris (`z-ai/glm-5.4`), et
+  // ouvert aux versions suivantes : la famille a pris ce pli à partir de 5.3.
+  /(^|\/)glm-(5\.([3-9]|\d{2})|[6-9]|\d{2})(?!\d)/i.test(model) ? "low" : "false"
+);
+var alreadyLeast = (think, least) => least === "false" ? wantsNoThinking(think) : think.trim().toLowerCase() === least;
 async function withRetries(attempt2, request) {
   try {
     return await played(attempt2, request);
   } catch (error) {
     if (!(error instanceof LlmError)) throw error;
-    if (error.reasoningExhausted && request.think && !wantsNoThinking(request.think)) {
-      return replay(attempt2, request, "reasoning-exhausted", "false", error.message);
+    const least = leastThinking(request.model);
+    if (error.reasoningExhausted && request.think && !alreadyLeast(request.think, least)) {
+      return replay(attempt2, request, "reasoning-exhausted", least, error.message);
     }
     if (error.thinkingRejected && request.think) {
       const badValue = rejectsThinkingValue(error.message);
@@ -923,7 +930,7 @@ var PROVIDERS = {
     label: "Ollama Cloud",
     client: ollamaClient,
     defaultBaseUrl: "https://ollama.com",
-    defaultModel: "glm-5.2:cloud",
+    defaultModel: "glm-5.4:cloud",
     prefixCache: false,
     supportsSeed: true
   },
@@ -1457,7 +1464,7 @@ var DEFAULT_DOCTRINE = [
 var DEFAULTS = {
   /** Provider des passes qui n'en désignent pas d'autre. */
   provider: "ollama",
-  model: "glm-5.2:cloud",
+  model: "glm-5.4:cloud",
   maxFindings: 20,
   budgetChars: 5e5,
   perFileChars: 8e4,
@@ -1535,7 +1542,7 @@ var DEFAULTS = {
 };
 var PASS_IDS = ["regression", "doctrine", "data", "merge"];
 var CHEAP_MODEL = {
-  ollama: "deepseek-v4.1-flash:cloud",
+  ollama: "deepseek-v4.1-flash:1214-cloud",
   deepseek: "deepseek-flash"
 };
 function mixFor(provider) {

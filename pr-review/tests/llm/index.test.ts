@@ -131,7 +131,7 @@ describe('le régime horaire', () => {
 describe('les défauts par provider', () => {
   /** Un nom Ollama envoyé à DeepSeek, c'était un 404 sur les quatre appels. */
   it('donne un modèle par défaut aux providers qui ont un catalogue connu', () => {
-    expect(PROVIDERS.ollama!.defaultModel).toBe('glm-5.2:cloud');
+    expect(PROVIDERS.ollama!.defaultModel).toBe('glm-5.4:cloud');
     expect(PROVIDERS.deepseek!.defaultModel).toBe('deepseek-flash');
   });
 
