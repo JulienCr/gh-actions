@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { NO_CALL_SITES } from '../src/callers';
 import {
   assembleContext,
   changedRanges,
@@ -337,6 +338,8 @@ describe('le contexte tel qu’une passe le voit', () => {
     skipped: [],
     omitted: [],
     windowed: [],
+    trimmedImports: 0,
+    callSites: NO_CALL_SITES,
   };
 
   it('laisse tout passer à une passe qui se sert des imports', () => {
@@ -549,5 +552,72 @@ describe('ce que le budget pèse', () => {
     });
     expect(context.omitted).toEqual([]);
     expect(context.windowed).toEqual(['src/g.ts']);
+  });
+});
+
+describe('les imports réduits et les appelants, à l’assemblage', () => {
+  const FILES: Record<string, string> = {
+    'src/a.ts': "import { used } from './lib';\n\nexport function price() {\n  return used();\n}\n",
+    'src/lib.ts': `export function used() {\n  return 1;\n}\n\n${'export const autre = 1;\n'.repeat(1)}`,
+    'src/data.json': '{}',
+    'src/cart.ts': "import { price } from './a';\n\nprice();\n",
+  };
+  const rawDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -4,1 +4,1 @@',
+    '-  return 0;',
+    '+  return used();',
+  ].join('\n');
+  const build = (over: Partial<AssembleOptions> = {}) =>
+    assemble({
+      rawDiff,
+      prFiles: [file('src/a.ts')],
+      readFile: (path) => FILES[path] ?? null,
+      exists: (path) => path in FILES,
+      search: () => [
+        { path: 'src/a.ts', line: 3, text: 'export function price() {' },
+        { path: 'src/cart.ts', line: 3, text: 'price();' },
+      ],
+      ...over,
+    });
+
+  it('ne garde d’un import que la déclaration nommée par le diff', () => {
+    const { imported, trimmedImports } = build({ trimImports: true });
+    expect(imported).toHaveLength(1);
+    expect(imported[0]!.numbered).toContain('1| export function used() {');
+    expect(imported[0]!.numbered).not.toContain('autre');
+    expect(trimmedImports).toBe(1);
+  });
+
+  /** Le cran `full` promet le comportement d'avant : rien n'y est réduit. */
+  it('laisse les imports entiers quand on ne lui demande pas de réduire', () => {
+    const { imported, trimmedImports } = build();
+    expect(imported[0]!.numbered).toContain('autre');
+    expect(imported[0]!.windowed).toBeUndefined();
+    expect(trimmedImports).toBe(0);
+  });
+
+  it('joint les usages de l’export modifié', () => {
+    expect(build().callSites.files.map((entry) => entry.path)).toEqual(['src/cart.ts']);
+  });
+
+  it('n’en joint aucun à qui a refusé tout contexte importé, ni sans recherche', () => {
+    expect(build({ budget: { ...BUDGET, importedChars: 0 } }).callSites.files).toEqual([]);
+    expect(build({ search: undefined }).callSites.files).toEqual([]);
+  });
+
+  it('retire aussi les usages à une passe qui ne reçoit pas les imports', () => {
+    expect(contextFor(build(), false).callSites.files).toEqual([]);
+  });
+});
+
+describe('la tête d’un extrait', () => {
+  /** gh-actions#17 : l'import était ligne 82, la tête s'arrêtait à la 40. */
+  it('va jusqu’à la fin du bloc d’imports', () => {
+    const content = [...Array(50).fill('// en-tête'), "import { x } from './x';", ...Array(300).fill('code')].join('\n');
+    const extract = windowFile(content, [{ start: 300, end: 300 }], WINDOW)!;
+    expect(extract).toContain(" 51| import { x } from './x';");
   });
 });

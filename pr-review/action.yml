@@ -190,7 +190,7 @@ inputs:
     default: ''
 
   merge-model:
-    description: "Modèle de la fusion, qui trie sans avoir le code sous les yeux."
+    description: "Modèle de la fusion, qui trie les trouvailles et tente de les démentir sur des extraits du dépôt."
     required: false
     default: ''
 
@@ -199,9 +199,10 @@ inputs:
       Ampleur des coupes dans ce qui est envoyé au modèle : full, balanced ou
       lean. « full » envoie tout à toutes les passes ; la seule qu'il puisse
       sauter est « doctrine », sur un dépôt qui n'en fournit aucune, son prompt
-      lui dictant alors sa sortie mot pour mot. « balanced » n'envoie les
-      fichiers importés qu'aux passes qui s'en servent et ne lance pas une passe
-      qu'une PR ne peut pas déclencher. « lean » resserre encore le contexte et
+      lui dictant alors sa sortie mot pour mot. « balanced » réduit les
+      fichiers importés aux déclarations que le diff nomme, ne les envoie qu'aux
+      passes qui s'en servent et ne lance pas une passe qu'une PR ne peut pas
+      déclencher. « lean » resserre encore le contexte et
       baisse le raisonnement de deux crans sur « doctrine » et d'un cran sur
       « données et accès ». Aucun cran ne supprime la passe « données et
       accès », et tout ce qu'un cran retire est déclaré dans le commentaire.
@@ -231,8 +232,8 @@ inputs:
 
   merge-thinking:
     description: >-
-      Effort de raisonnement de la fusion, qui trie les trouvailles des trois
-      passes sans avoir le code sous les yeux. Laissé vide : low quand le mix
+      Effort de raisonnement de la fusion, qui confronte les trouvailles des
+      trois passes à des extraits du dépôt, puis les trie. Laissé vide : low quand le mix
       s'applique, high sinon. Plus bas que « thinking » à dessein : c'est la
       fusion qui s'ajoute au mur du job.
     required: false
@@ -321,10 +322,11 @@ inputs:
 
   imports-budget-chars:
     description: >-
-      Plafond des fichiers que les fichiers touchés importent, joints en
-      contexte pour que le modèle tranche un doute au lieu de le signaler. Budget
+      Plafond de ce que les fichiers touchés importent, joint en contexte pour
+      que le modèle tranche un doute au lieu de le signaler. Il borne aussi les
+      usages des symboles modifiés, qui ont leur propre plafond de 40000. Budget
       distinct de « budget-chars » : les fichiers de la PR gardent le leur quoi
-      qu'il arrive. 0 désactive le contexte importé. Laissé vide, il vaut 300000,
+      qu'il arrive. 0 désactive les deux. Laissé vide, il vaut 300000,
       ou 120000 au cran « lean » ; renseigné, il l'emporte sur le cran.
     required: false
     default: ''

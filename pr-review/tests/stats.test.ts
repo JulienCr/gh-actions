@@ -40,6 +40,7 @@ const BLOCKS: InputBreakdown = {
   diff: 26_000,
   touched: 178_000,
   imported: 102_000,
+  callSites: 0,
   meta: 12_442,
 };
 
@@ -142,6 +143,7 @@ describe('le tableau de --count-only', () => {
   it('ventile l’entrée par bloc, ce qui est la décision que le tableau sert', () => {
     expect(table).toContain('fichiers touchés 54 %');
     expect(table).toContain('imports 31 %');
+    expect(table).toContain('appelants 0 %');
   });
 
   /**

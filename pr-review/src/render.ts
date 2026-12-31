@@ -2,7 +2,7 @@
  * Mise en forme du commentaire posté sur la PR. Module **pur**.
  */
 
-import { formatCost } from './stats';
+import { formatCost, type TriageCounts } from './stats';
 
 /** Permet de retrouver le commentaire de la review parmi les autres. */
 export const MARKER = '<!-- aristarque -->';
@@ -174,6 +174,15 @@ export interface Footer {
    * sur un fichier absent du diff.
    */
   imported: number;
+  /** Imported files cut down to what the diff names, or left out. A cut is said. */
+  trimmedImports: number;
+  /** Files whose uses of a changed symbol were shown. */
+  callSites: number;
+  /**
+   * How the findings fared against the repository. `null`: not checked, which
+   * is said too, or an unchecked report would read like a checked one.
+   */
+  triage: TriageCounts | null;
   /** Passes qui n'ont pas abouti. Une review partielle doit se déclarer. */
   failedPasses: string[];
   /**
@@ -220,6 +229,20 @@ function renderFooter(footer: Footer): string {
         ? ` (hors ${footer.importsWithheld.map((label) => `« ${label} »`).join(', ')})`
         : '';
     bits.push(`${footer.imported} fichier(s) importés joints en contexte${withheld}`);
+  }
+  if (footer.trimmedImports > 0) {
+    bits.push(`${footer.trimmedImports} import(s) réduits aux déclarations que le diff nomme`);
+  }
+  if (footer.callSites > 0) {
+    bits.push(`usages des symboles modifiés montrés dans ${footer.callSites} fichier(s)`);
+  }
+  if (footer.triage === null) bits.push('trouvailles non confrontées au dépôt');
+  else if (footer.triage.findings > 0) {
+    const { findings, refuted, confirmed, unsettled } = footer.triage;
+    bits.push(
+      `${findings} trouvaille(s) confrontées au dépôt : ${refuted} démentie(s), ` +
+        `${confirmed} confirmée(s), ${unsettled} non tranchée(s)`,
+    );
   }
   if (footer.skipped.length > 0) {
     bits.push(`${footer.skipped.length} fichier(s) générés ignorés`);

@@ -11,17 +11,31 @@
  *    chaîne française est de l'éditorial en dur ou un libellé technique, ou si
  *    une requête franchit une frontière de rôle. Avec les contextes longs des
  *    modèles visés et des PR à ~2500 lignes, ça tient très largement.
- * 2. On y joint, en second rang, les fichiers que ceux-là importent. Mesuré sur
- *    une PR réelle : 92 000 tokens envoyés pour une fenêtre de 976 000. La place
- *    existait, et elle manquait exactement là où le modèle devait renoncer à
- *    trancher, faute d'avoir l'appelant ou l'enum sous les yeux.
+ * 2. On y joint, en second rang, ce qui permet de trancher : les déclarations
+ *    importées que le diff nomme, et les endroits qui utilisent ce que la PR
+ *    change. Les imports partaient en entier et les appelants jamais : mesuré
+ *    sur sept PR de ce dépôt, 25 000 tokens d'imports par passe dont 1 600
+ *    portaient les déclarations nommées, et 39 % des usages hors de vue. Le
+ *    cran `full` garde les imports entiers.
  * 3. Toute troncature est déclarée dans le commentaire final. Une review
  *    silencieusement partielle se lit exactement comme une review complète,
  *    c'est le pire des deux mondes.
  */
 
+import { collectCallSites, NO_CALL_SITES, type CallSites, type SearchWords } from './callers';
+import {
+  mergeRanges,
+  numberLines,
+  renderRanges,
+  splitLines,
+  type FileContent,
+  type LineRange,
+} from './excerpts';
 import type { PrFile } from './gh';
 import { collectImports, type ExistsPredicate } from './imports';
+import { changedExports, importBlockEnd, isScript, usedDeclarations } from './symbols';
+
+export { mergeRanges, numberLines, type FileContent, type LineRange } from './excerpts';
 
 /** Prédicat « ce chemin est-il hors review ». Vient de `compileMatcher`. */
 export type SkipPredicate = (path: string) => boolean;
@@ -146,34 +160,6 @@ export function foldAddedFiles(diff: string, folded: Set<string>): string {
 }
 
 /**
- * Découpe en lignes réelles.
- *
- * Un fichier qui finit par un saut de ligne produit un dernier élément vide qui
- * n'est pas une ligne : le garder décalerait le compte d'une unité, et avec lui
- * tous les `chemin:ligne` cités.
- */
-function splitLines(content: string): string[] {
-  const lines = content.split('\n');
-  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  return lines;
-}
-
-const gutter = (line: number, width: number) => `${String(line).padStart(width, ' ')}| `;
-
-/** Numérote les lignes, pour que le modèle puisse citer un `chemin:ligne` juste. */
-export function numberLines(content: string): string {
-  const lines = splitLines(content);
-  const width = String(lines.length).length;
-  return lines.map((line, index) => `${gutter(index + 1, width)}${line}`).join('\n');
-}
-
-/** Un intervalle de lignes du fichier APRÈS changement, bornes incluses. */
-export interface LineRange {
-  start: number;
-  end: number;
-}
-
-/**
  * Les lignes touchées, lues sur les en-têtes `@@` d'un bloc de diff.
  *
  * Seul le côté droit compte : c'est le seul numéro que le modèle puisse citer,
@@ -201,27 +187,10 @@ export function changedRanges(chunkBody: string): LineRange[] {
   return ranges;
 }
 
-/** Fusionne, borne et ordonne des intervalles. */
-export function mergeRanges(ranges: LineRange[], joinGap: number, lastLine: number): LineRange[] {
-  const clamped = ranges
-    .map((range) => ({ start: Math.max(1, range.start), end: Math.min(lastLine, range.end) }))
-    .filter((range) => range.start <= range.end)
-    .sort((a, b) => a.start - b.start);
-
-  const merged: LineRange[] = [];
-  for (const range of clamped) {
-    const last = merged[merged.length - 1];
-    // Un trou plus court que sa propre bannière ne vaut pas d'être ouvert.
-    if (last && range.start - last.end - 1 <= joinGap) last.end = Math.max(last.end, range.end);
-    else merged.push({ ...range });
-  }
-  return merged;
-}
-
 export interface WindowOptions {
   /** Lignes gardées de part et d'autre de chaque hunk. */
   pad: number;
-  /** Lignes de tête toujours fournies : imports, types, en-tête de fichier. */
+  /** Lignes de tête toujours fournies, étendues à la fin du bloc d'imports. */
   head: number;
   /** En dessous de cette taille, le fichier part entier. */
   minLines: number;
@@ -230,17 +199,6 @@ export interface WindowOptions {
   /** Au-delà de cette couverture, autant tout envoyer. */
   maxCoverage: number;
 }
-
-/**
- * La bannière qui déclare un trou.
- *
- * En anglais comme le reste des consignes, et volontairement illisible comme du
- * code : le modèle doit pouvoir la distinguer d'un commentaire au premier coup
- * d'œil. Elle dit ce qui manque ET combien, parce qu'« il n'y a rien ici » et
- * « on ne vous a pas montré 275 lignes » ne mènent pas aux mêmes conclusions.
- */
-const gap = (from: number, to: number) =>
-  `==== lines ${from}-${to} of this file were NOT given to you (${to - from + 1} lines) ====`;
 
 /**
  * Le contenu numéroté d'un fichier, réduit aux fenêtres autour de ses hunks.
@@ -264,7 +222,9 @@ export function windowFile(
 
   const windows = mergeRanges(
     [
-      { start: 1, end: options.head },
+      // Sans la fin du bloc d'imports, un import bien présent ligne 82 se lit
+      // comme un import oublié : c'est arrivé, et la review l'a publié.
+      { start: 1, end: Math.max(options.head, importBlockEnd(lines)) },
       ...ranges.map((range) => ({ start: range.start - options.pad, end: range.end + options.pad })),
     ],
     options.joinGap,
@@ -273,26 +233,7 @@ export function windowFile(
 
   const kept = windows.reduce((total, window) => total + window.end - window.start + 1, 0);
   if (kept > lines.length * options.maxCoverage) return null;
-
-  const width = String(lines.length).length;
-  const out: string[] = [];
-  let cursor = 1;
-  for (const window of windows) {
-    if (window.start > cursor) out.push(gap(cursor, window.start - 1));
-    for (let line = window.start; line <= window.end; line += 1) {
-      out.push(`${gutter(line, width)}${lines[line - 1]}`);
-    }
-    cursor = window.end + 1;
-  }
-  if (cursor <= lines.length) out.push(gap(cursor, lines.length));
-  return out.join('\n');
-}
-
-export interface FileContent {
-  path: string;
-  numbered: string;
-  /** Fourni par extraits autour de ses hunks, pas en entier. */
-  windowed?: boolean;
+  return renderRanges(lines, windows);
 }
 
 export interface ContextBudget {
@@ -320,6 +261,10 @@ export interface AssembledContext {
    * importe. Ils servent à juger le changement, pas à être jugés.
    */
   imported: FileContent[];
+  /** Imported files cut down to the declarations the diff names, or left out. */
+  trimmedImports: number;
+  /** Where the changed symbols are used, outside every excerpt above. */
+  callSites: CallSites;
   /** Fichiers écartés du diff comme du contenu (générés, binaires, lockfiles). */
   skipped: string[];
   /** Fichiers relus dans le diff mais dont le contenu intégral n'a pas tenu. */
@@ -342,6 +287,13 @@ export interface AssembleOptions {
   budget: ContextBudget;
   /** `null` : aucun fenêtrage, tout fichier retenu part entier. */
   window?: WindowOptions | null;
+  /**
+   * Keep only the imported declarations the diff names. Off: whole files, which
+   * is what `full` promises.
+   */
+  trimImports?: boolean;
+  /** Absent: no call site is looked for. */
+  search?: SearchWords;
 }
 
 /**
@@ -359,11 +311,14 @@ export function assembleContext({
   isSkipped,
   budget,
   window = null,
+  trimImports = false,
+  search,
 }: AssembleOptions): AssembledContext {
   const { diff, skipped } = filterDiff(rawDiff, isSkipped);
 
   // Les plages touchées, lues une fois sur le diff déjà filtré.
-  const ranges = new Map(splitDiffByFile(diff).map((chunk) => [chunk.path, changedRanges(chunk.body)]));
+  const chunks = splitDiffByFile(diff);
+  const ranges = new Map(chunks.map((chunk) => [chunk.path, changedRanges(chunk.body)]));
 
   const sources: { path: string; content: string; rendered: string; windowed: boolean }[] = [];
   const omitted: string[] = [];
@@ -412,7 +367,33 @@ export function assembleContext({
     ...(source.windowed ? { windowed: true } : {}),
   }));
 
-  const imported = readImported({ sources, readFile, exists, isSkipped, budget });
+  const { imported, trimmed } = readImported({
+    sources,
+    readFile,
+    exists,
+    isSkipped,
+    budget,
+    diff: trimImports ? diff : null,
+  });
+
+  const bodies = new Map(chunks.map((chunk) => [chunk.path, chunk.body]));
+  const callSites = search
+    ? collectCallSites({
+        changed: new Map(
+          sources
+            .filter((source) => isScript(source.path))
+            .map((source) => [source.path, changedExports(source.content, bodies.get(source.path) ?? '')]),
+        ),
+        search,
+        readFile,
+        exists,
+        isExcluded: isSkipped,
+        shown: [...files, ...imported],
+        // Within the imports' own budget: a repository that set it to zero
+        // asked for no context beyond its PR.
+        budgetChars: Math.min(CALL_SITES_BUDGET_CHARS, budget.importedChars),
+      })
+    : NO_CALL_SITES;
 
   // Le repli du diff se décide APRÈS la sélection des contenus : seul un fichier
   // neuf dont le contenu part vraiment a un diff redondant.
@@ -425,6 +406,8 @@ export function assembleContext({
     diff: foldAddedFiles(diff, added),
     files,
     imported,
+    trimmedImports: trimmed,
+    callSites,
     skipped,
     omitted,
     windowed: sources.filter((source) => source.windowed).map((source) => source.path),
@@ -440,7 +423,7 @@ export function assembleContext({
  * par appel, sans avoir le droit d'y relever quoi que ce soit.
  */
 export function contextFor(context: AssembledContext, imports: boolean): AssembledContext {
-  return imports ? context : { ...context, imported: [] };
+  return imports ? context : { ...context, imported: [], callSites: NO_CALL_SITES };
 }
 
 interface ImportedOptions {
@@ -449,9 +432,15 @@ interface ImportedOptions {
   exists: ExistsPredicate;
   isSkipped: SkipPredicate;
   budget: ContextBudget;
-  /** `null` : aucun fenêtrage, tout fichier retenu part entier. */
-  window?: WindowOptions | null;
+  /** The diff whose names pick the declarations to keep. `null`: keep it all. */
+  diff: string | null;
 }
+
+/**
+ * Room for the call sites, ~11 000 tokens. Seven measured PRs ask for 4 100 on
+ * average and 7 100 at most.
+ */
+const CALL_SITES_BUDGET_CHARS = 40_000;
 
 /**
  * Lit les fichiers importés par ceux de la PR, dans la limite de leur budget.
@@ -464,27 +453,48 @@ interface ImportedOptions {
  * fichiers touchés : le contexte importé est un bonus, on n'a jamais promis de
  * l'avoir lu en entier.
  */
-function readImported({ sources, readFile, exists, isSkipped, budget }: ImportedOptions): FileContent[] {
-  if (budget.importedChars <= 0) return [];
+function readImported({ sources, readFile, exists, isSkipped, budget, diff }: ImportedOptions): {
+  imported: FileContent[];
+  trimmed: number;
+} {
+  if (budget.importedChars <= 0) return { imported: [], trimmed: 0 };
 
   const paths = collectImports(sources, { exists, isExcluded: isSkipped });
-  const contents = new Map<string, string>();
+  const contents = new Map<string, { text: string; excerpt: boolean }>();
+  let trimmed = 0;
   for (const path of paths) {
     const content = readFile(path);
-    if (content !== null && content.length <= budget.perFileChars) contents.set(path, content);
+    if (content === null) continue;
+    const used = diff === null ? null : usedDeclarations(path, content, diff);
+    if (used === null) {
+      // Pesé sur sa matière brute, comme un fichier touché entier.
+      if (content.length <= budget.perFileChars) contents.set(path, { text: content, excerpt: false });
+      continue;
+    }
+    trimmed += 1;
+    if (used.length === 0) continue;
+    const lines = splitLines(content);
+    contents.set(path, {
+      text: renderRanges(lines, mergeRanges(used, 5, lines.length)),
+      excerpt: true,
+    });
   }
 
   // Mêmes plus-petits-d'abord que pour les fichiers touchés, et pour la même
   // raison : huit dépendances lues valent mieux qu'une seule énorme.
   const kept = new Set<string>();
-  let used = 0;
-  for (const [path, content] of [...contents].sort((a, b) => a[1].length - b[1].length)) {
-    if (used + content.length > budget.importedChars) continue;
-    used += content.length;
+  let total = 0;
+  for (const [path, { text }] of [...contents].sort((a, b) => a[1].text.length - b[1].text.length)) {
+    if (total + text.length > budget.importedChars) continue;
+    total += text.length;
     kept.add(path);
   }
 
-  return paths
+  const imported = paths
     .filter((path) => kept.has(path))
-    .map((path) => ({ path, numbered: numberLines(contents.get(path)!) }));
+    .map((path): FileContent => {
+      const { text, excerpt } = contents.get(path)!;
+      return excerpt ? { path, numbered: text, windowed: true } : { path, numbered: numberLines(text) };
+    });
+  return { imported, trimmed };
 }

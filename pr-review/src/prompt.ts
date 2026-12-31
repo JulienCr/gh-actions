@@ -17,7 +17,9 @@
  * copies d'une règle de citation dériveraient en trois règles différentes.
  */
 
+import type { CallSites } from './callers';
 import type { AssembledContext } from './context';
+import { renderFacts, type ReviewFacts } from './facts';
 import type { PrMeta } from './gh';
 
 export interface DoctrineFile {
@@ -31,6 +33,8 @@ export interface PromptOptions {
   /** Cadrage libre, quand la doctrine du dépôt n'en donne pas. Souvent vide. */
   projectSummary: string;
   doctrine: DoctrineFile[];
+  /** What the runner already knows. Absent: nothing is said. */
+  facts?: ReviewFacts;
 }
 
 function renderDoctrine(files: DoctrineFile[]): string {
@@ -115,14 +119,19 @@ reader doubt the whole finding, and a true finding dies with its invented suppor
 }
 
 /**
- * The context sent to a pass: the PR, its diff, its files, its imports.
+ * The context sent to a pass: the PR, its diff, its files, its surroundings.
  *
  * This text is the prefix shared between passes, and a provider's prefix
  * cache needs byte-for-byte equality: no phrase may vary with what the pass
- * receives, and imported files render LAST so a pass without them gets a
- * strict prefix of one that has them. See `groupForCache` in `passes.ts`.
+ * receives, and imports then call sites render LAST so a pass without them
+ * gets a strict prefix of one that has them. See `groupForCache` in
+ * `passes.ts`.
  */
-export function buildUserPrompt(meta: PrMeta, context: AssembledContext): string {
+export function buildUserPrompt(
+  meta: PrMeta,
+  context: AssembledContext,
+  facts?: ReviewFacts,
+): string {
   const fileList = meta.files
     .map((file) => {
       const flag = context.skipped.includes(file.path) ? ' (not reviewed)' : '';
@@ -132,7 +141,7 @@ export function buildUserPrompt(meta: PrMeta, context: AssembledContext): string
 
   const contents =
     context.files.length > 0
-      ? context.files.map(renderFile).join('\n\n')
+      ? context.files.map((file) => renderFile(file)).join('\n\n')
       : '(no full content available, work from the diff alone)';
 
   const omitted =
@@ -153,7 +162,9 @@ ${meta.body.trim() || '(empty)'}
 ## Changed files
 
 ${fileList}${omitted}
-
+${facts ? `
+${renderFacts(facts, context.skipped.length > 0)}
+` : ''}
 ## Diff
 
 \`\`\`diff
@@ -165,13 +176,16 @@ ${context.diff}
 Lines are numbered. That number is the one you cite in \`path:line\`. Any file absent from the
 sections below was not given to you: do not describe its contents.
 ${renderGaps(context.windowed.length > 0)}
-${contents}${renderImported(context.imported)}`;
+${contents}${renderImported(context.imported)}${renderCallSites(context.callSites)}`;
 }
 
-const renderFile = (file: { path: string; numbered: string; windowed?: boolean }) => {
+const renderFile = (
+  file: { path: string; numbered: string; windowed?: boolean },
+  excerpt = 'the lines around the changes only',
+) => {
   // Redit sur le titre ce que la bannière dit dans le corps : un modèle qui
   // traverse quatre-vingt-dix kilo-octets oublie une consigne lue plus haut.
-  const note = file.windowed ? ' (excerpt: the lines around the changes only)' : '';
+  const note = file.windowed ? ` (excerpt: ${excerpt})` : '';
   return `### ${file.path}${note}\n\n\`\`\`\n${file.numbered}\n\`\`\``;
 };
 
@@ -209,8 +223,12 @@ may conclude from a gap is nothing at all.
  * trouvailles se noient. La consigne doit dire à quoi ces fichiers servent,
  * c'est-à-dire à trancher, et pas à être jugés.
  */
-function renderImported(files: { path: string; numbered: string }[]): string {
+function renderImported(files: AssembledContext['imported']): string {
   if (files.length === 0) return '';
+
+  const excerpts = files.some((file) => file.windowed)
+    ? `\n\nSome are excerpts, cut down to the declarations the diff names. ${GAP_RULE}`
+    : '';
 
   return `
 
@@ -222,7 +240,41 @@ cite them as evidence.
 
 **Do not review them.** Every finding must be about a changed file listed above. A defect that
 lives only in one of these files is out of scope: this PR did not introduce it, and its author
-did not ask. Use them to prove or to kill a doubt about the change itself.
+did not ask. Use them to prove or to kill a doubt about the change itself.${excerpts}
 
-${files.map(renderFile).join('\n\n')}`;
+${files.map((file) => renderFile(file, 'only the declarations the diff names')).join('\n\n')}`;
+}
+
+/**
+ * Said again next to each kind of excerpt rather than once for all.
+ *
+ * The passes that share a prefix do not receive the same sections: one phrase
+ * placed before them, and accorded to what follows, would break the cache.
+ */
+const GAP_RULE = `A line reading « ==== lines … were NOT given
+to you ==== » stands for code that exists and was withheld: conclude nothing from it.`;
+
+/**
+ * Where the changed symbols are used: the caller's side, for real.
+ *
+ * The one place where a file outside the PR may appear in a finding, because
+ * breaking it is what the PR did. The finding still cites the changed file
+ * first: the merge drops any that is not about a file of the PR.
+ */
+function renderCallSites({ files, hidden }: CallSites): string {
+  if (files.length === 0) return '';
+
+  return `
+
+## Call sites of what this PR changes
+
+Where the symbols changed by this PR are used, when no excerpt above shows it. Go through them one
+by one: does each still hold with the new signature, return value, thrown errors and side effects?
+
+A call site this PR breaks is a finding about THIS PR: cite the changed file first, then the call
+site. Judge nothing else in these files. ${GAP_RULE}${
+    hidden > 0 ? `\n\n${hidden} more use(s) were found and left out, for lack of room.` : ''
+  }
+
+${files.map((file) => renderFile(file, 'the lines around each use')).join('\n\n')}`;
 }

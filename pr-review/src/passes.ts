@@ -9,11 +9,14 @@
  *
  * La fusion arrive après, quand toutes les trouvailles sont sur la table : c'est
  * le seul endroit d'où l'on peut dédupliquer deux formulations d'un même bug et
- * arbitrer entre elles. C'est aussi le seul endroit où le plafond de puces a un
+ * arbitrer entre elles. Elle reçoit les extraits du dépôt que chaque trouvaille
+ * cite (`evidence.ts`), et commence par essayer de les démentir. C'est aussi le seul endroit où le plafond de puces a un
  * sens, sinon trois passes rendraient trois fois le plafond.
  */
 
 import type { AssembledContext } from './context';
+import { TRIAGE_HEADING } from './evidence';
+import { renderFacts, type ReviewFacts } from './facts';
 import type { PrFile, PrMeta } from './gh';
 import type { ChatMessage } from './llm/types';
 import { buildPreamble, buildUserPrompt, type PromptOptions } from './prompt';
@@ -43,8 +46,8 @@ ${PASS_HEADING}
 - [bloquant] \`chemin/fichier.ts:42\` : ce qui casse, et ce que ça produit ici.
 - [corriger] \`chemin/fichier.tsx:17\` : …
 - [suggestion] \`chemin/fichier.ts:88\` : …
-- [doute] \`chemin/fichier.ts:120\` : ce que tu soupçonnes sans pouvoir le prouver, et ce qu'il
-  faudrait regarder pour trancher.
+- [doute] \`chemin/fichier.ts:120\` : ce que tu soupçonnes sans pouvoir le prouver.
+  voir : \`chemin/autre.ts:40-60\`, \`nomDuSymbole\`
 
 Labels, one per bullet:
 
@@ -53,11 +56,16 @@ Labels, one per bullet:
 - **corriger**: breaks a rule from the doctrine above, or a probable but undemonstrated bug.
 - **suggestion**: optional improvement, debt, test blind spot. A finding outside this PR's scope
   goes here, labelled as such, and proposes opening an issue. It never blocks.
-- **doute**: what you cannot settle with the files you were given. Say what would settle it.${
+- **doute**: what you cannot settle with the files you were given.${
   hasImports
     ? '\n  A doubt that the context files above DO settle is not a doubt: read them and conclude.'
     : ''
 }
+
+**The « voir » line.** Whenever a finding, whatever its label, rests on something you could not
+see, add one line « voir : » under it, naming in backticks what would settle it: a file and its
+lines, or the name of a symbol. A script opens the repository there and attaches the excerpt for
+the pass that writes the report. Name what it can open, three targets at most, never a question.
 
 No ceiling on this pass: report everything you found on your axis. Ranking happens later.
 
@@ -194,8 +202,8 @@ None of them is visible in a diff read line by line, which is exactly why they s
 production.
 
 1. **The caller's side.** A changed signature, return shape, thrown error or nullability breaks
-   whoever calls it. The context files include what the changed files import: use them. When the
-   caller is genuinely absent from your context, report a doubt.
+   whoever calls it. When your context ends with a « Call sites » section, that is them: go
+   through it use by use. When a caller is genuinely absent from your context, report a doubt.
 2. **Error paths.** What happens when this throws, returns null, times out, or gets an empty
    list? An error caught, logged and swallowed is a silent failure: the feature is dead and
    nobody is told.
@@ -368,10 +376,12 @@ export function buildPassMessages(
 ): ChatMessage[] {
   return [
     { role: 'system', content: buildPreamble(options) },
-    { role: 'user', content: buildUserPrompt(meta, seen) },
+    { role: 'user', content: buildUserPrompt(meta, seen, options.facts) },
     // La consigne sur les doutes ne s'écrit que s'il y a bien une section de
     // fichiers de contexte à lire : sinon elle désigne du vide.
-    { role: 'user', content: `${pass.objective}\n\n${passOutput(seen.imported.length > 0)}` },
+    { role: 'user', content: `${pass.objective}\n\n${passOutput(
+        seen.imported.length + seen.callSites.files.length > 0,
+      )}` },
   ];
 }
 
@@ -473,6 +483,13 @@ export interface MergeOptions {
    * hédgeait sur son absence : `index.ts` savait laquelle manquait, elle non.
    */
   passes: readonly Pass[];
+  /**
+   * Do repository excerpts travel with the findings?
+   *
+   * They decide what the merge may do: with them it tries to disprove each
+   * finding; without them it can only sort, and says so.
+   */
+  evidence?: boolean;
 }
 
 /** Une énumération anglaise : virgules, puis « and » devant le dernier terme. */
@@ -500,36 +517,88 @@ function opening(repo: string, passes: readonly Pass[]): string {
 }
 
 /**
- * La fusion ne reçoit pas le code.
+ * What the merge may conclude, depending on what it has in front of it.
  *
- * Trois passes l'ont déjà envoyé trois fois ; une quatrième copie n'achèterait
- * rien, parce que le travail qui reste est de trier, pas de relire. En
- * contrepartie il faut le lui dire franchement, sans quoi elle complèterait de
- * mémoire une trouvaille qu'elle trouve trop courte, et inventerait.
+ * Without excerpts, it must be told frankly that it has no code, or it completes
+ * from memory a finding it deems too short, and invents.
+ *
+ * With them, it is asked to DISPROVE, not to approve: a model asked whether a
+ * finding is right agrees with it. What nothing contradicts stays, since the
+ * pass that wrote it saw more than the excerpts show.
  */
+function sources(options: MergeOptions): string {
+  const rules = `- Never add a finding. If it is not in their lists, it does not exist.
+- Never invent a line number, a path, or a detail to make a bullet sound firmer. Keep the
+  \`path:line\` they wrote, exactly as they wrote it.
+- When a bullet is too vague to be useful, keep it as is or drop it. Do not complete it.`;
+
+  if (!options.evidence) {
+    return `**You do not have the code.** You only have what they wrote. So:
+
+${rules}`;
+  }
+
+  return `**You do not have the whole code.** You have what they wrote, and excerpts a script read in the
+repository around what each finding cites. So:
+
+${rules}
+
+# First, try to disprove each finding
+
+Take them one by one, by number, against the excerpts. Do not look for reasons to agree.
+
+- **réfuté**: an excerpt directly contradicts its key claim. The import it could not see is there,
+  the value it believes unhandled is handled. It does not go in the report, not even in passing.
+- **confirmé**: an excerpt shows what it claims. State it as a fact: drop « à vérifier », « à
+  confirmer » and any mention of what would settle it, since it is settled.
+- **non tranché**: the excerpts do neither. If its reviewer stated it firmly, keep it as written. If
+  its reviewer only suspected it (a « doute », or a bullet that asks for a check), it ${
+    options.softSections ? 'goes under « À vérifier »' : 'does not go in the report'
+  }.
+
+What an excerpt does NOT show refutes nothing. They show files AFTER the change, so what the PR
+removed is not there; and a line reading « ==== lines … were NOT given to you ==== » stands for code
+that exists.`;
+}
+
+/** The section a script reads ahead of the report. Verdict first, then why. */
+const triageTemplate = `First, a section a script reads and nobody posts: one line per finding, the verdict, then the line
+that settles it, in fifteen words at most.
+
+${TRIAGE_HEADING}
+- F1 réfuté : \`import { x } from './y'\` est en ligne 12
+- F2 confirmé : la ligne 40 rend \`null\` sans garde
+- F3 non tranché
+
+Then the report. The « F1 » numbers and the « voir » lines are bookkeeping: they never appear in it.
+
+`;
+
 export function buildMergeSystemPrompt(options: MergeOptions): string {
+  const evidence = options.evidence === true;
+  // With excerpts, an unproven bullet has already been dealt with above. Saying
+  // it twice, in two different ways, would leave the model to pick one.
+  const unproven = evidence
+    ? ''
+    : ` A « bloquant » resting on an
+   unverified assumption ${
+     options.softSections
+       ? 'belongs under « À vérifier »'
+       : 'stays under « À corriger », with what would settle it said in the bullet'
+   }.`;
+
   return `${opening(options.repo, options.passes)} You are assembling
 their findings into the single comment that gets posted on the PR.
 
-**You do not have the code.** You only have what they wrote. So:
+${sources(options)}
 
-- Never add a finding. If it is not in their lists, it does not exist.
-- Never invent a line number, a path, or a detail to make a bullet sound firmer. Keep the
-  \`path:line\` they wrote, exactly as they wrote it.
-- When a bullet is too vague to be useful, keep it as is or drop it. Do not complete it.
-
-# What to do with their findings
+# ${evidence ? 'Then, what to do with those that remain' : 'What to do with their findings'}
 
 1. **Deduplicate.** Two reviewers describe the same defect in different words: keep one bullet,
    the one that says best what breaks and what it produces. Two defects in the same file are not
    duplicates.
 2. **Arbitrate the label.** They each judged on their own axis and could not see the others. A
-   « corriger » that turns out to lose data is « Bloquant ». A « bloquant » resting on an
-   unverified assumption ${
-     options.softSections
-       ? 'belongs under « À vérifier »'
-       : 'stays under « À corriger », with what would settle it said in the bullet'
-   }.
+   « corriger » that turns out to lose data is « Bloquant ».${unproven}
 3. **Rank, then cut.** ${options.maxFindings} bullets maximum${
     options.softSections
       ? ' across Bloquant, À corriger and Suggestions, plus at most five under À vérifier'
@@ -549,7 +618,7 @@ their findings into the single comment that gets posted on the PR.
 
 # Expected output
 
-Return exactly these ${options.softSections ? 'five' : 'three'} sections, in this order, as markdown, and nothing before them.
+${evidence ? triageTemplate : ''}Return exactly these ${options.softSections ? 'five' : 'three'} sections, in this order, as markdown, and nothing ${evidence ? 'after' : 'before'} them.
 
 ${outputTemplate(options.softSections)}
 
@@ -565,7 +634,18 @@ export interface PassFindings {
   findings: string;
 }
 
-export function buildMergeUserPrompt(meta: PrMeta, results: PassFindings[]): string {
+/** What travels with the findings, each part optional. */
+export interface MergeAttachments {
+  facts?: ReviewFacts;
+  /** The section `gatherEvidence` wrote. Empty: nothing to attach. */
+  evidence?: string;
+}
+
+export function buildMergeUserPrompt(
+  meta: PrMeta,
+  results: PassFindings[],
+  { facts, evidence }: MergeAttachments = {},
+): string {
   const blocks = results
     .map((result) => `## Reviewer: ${result.pass.label}\n\n${result.findings.trim()}`)
     .join('\n\n');
@@ -586,8 +666,8 @@ Every finding you keep must be about one of these. A path that is not in this li
 context file, which this PR does not touch: drop that finding.
 
 ${fileList}
-
+${facts ? `\n${renderFacts(facts, false)}\n\nDrop a finding that only doubts what these settle.\n` : ''}
 # What the reviewers found
 
-${blocks}`;
+${blocks}${evidence ? `\n\n${evidence}` : ''}`;
 }

@@ -100,6 +100,9 @@ const FOOTER: Footer = {
   skipped: [],
   omitted: [],
   imported: 0,
+  trimmedImports: 0,
+  callSites: 0,
+  triage: { findings: 0, refuted: 0, confirmed: 0, unsettled: 0 },
   failedPasses: [],
   skippedPasses: [],
   windowed: [],
@@ -381,5 +384,36 @@ describe('le tag de run', () => {
     const tagged = withRunTag(body, '99.1');
     expect(tagged.split('\n')[0]).toBe(MARKER);
     expect(tagged.endsWith(runTag('99.1'))).toBe(true);
+  });
+});
+
+describe('le pied de page dit ce qui a été vérifié et réduit', () => {
+  const footer = (over: Partial<Footer>) =>
+    renderComment({ ...OPTIONS, review: '## Verdict\nok', footer: { ...FOOTER, ...over } });
+
+  it('compte les trouvailles démenties, confirmées et non tranchées', () => {
+    expect(footer({ triage: { findings: 12, refuted: 3, confirmed: 5, unsettled: 4 } })).toContain(
+      '12 trouvaille(s) confrontées au dépôt : 3 démentie(s), 5 confirmée(s), 4 non tranchée(s)',
+    );
+  });
+
+  /** Un rapport non vérifié ne doit pas se lire comme un rapport vérifié. */
+  it('avoue une vérification qui n’a pas eu lieu', () => {
+    expect(footer({ triage: null })).toContain('trouvailles non confrontées au dépôt');
+  });
+
+  it('se tait quand il n’y avait rien à vérifier', () => {
+    expect(footer({})).not.toContain('confrontées');
+  });
+
+  it('déclare les imports réduits et les fichiers où un usage a été montré', () => {
+    const comment = footer({ trimmedImports: 5, callSites: 3 });
+    expect(comment).toContain('5 import(s) réduits aux déclarations que le diff nomme');
+    expect(comment).toContain('usages des symboles modifiés montrés dans 3 fichier(s)');
+  });
+
+  it('ne laisse pas le tri de la fusion arriver dans le commentaire', () => {
+    const review = '## Tri\n- F1 réfuté : ligne 82\n\n## Verdict\nPR saine.';
+    expect(renderComment({ ...OPTIONS, review, footer: FOOTER })).not.toContain('F1');
   });
 });

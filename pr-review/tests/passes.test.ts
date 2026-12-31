@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { NO_CALL_SITES } from '../src/callers';
 import type { AssembledContext } from '../src/context';
 import type { PrMeta } from '../src/gh';
 import {
@@ -40,6 +41,8 @@ const context = (imports: boolean): AssembledContext => ({
   skipped: [],
   omitted: [],
   windowed: [],
+  trimmedImports: 0,
+  callSites: NO_CALL_SITES,
 });
 
 /**
@@ -579,5 +582,79 @@ describe('le regroupement pour le cache', () => {
       ['doctrine', 'data'],
       ['regression'],
     ]);
+  });
+});
+
+/**
+ * La fusion publiait des questions : sur 58 puces de huit rapports, 30 étaient
+ * des doutes, dont 13 démentis par un fichier présent sur le runner.
+ */
+describe('la fusion, quand les extraits du dépôt accompagnent les trouvailles', () => {
+  const merge = (over: { softSections?: boolean; evidence?: boolean } = {}) =>
+    buildMergeSystemPrompt({
+      repo: 'JulienCr/exemple',
+      maxFindings: 20,
+      passes: PASSES,
+      softSections: false,
+      evidence: true,
+      ...over,
+    });
+
+  it('lui demande de démentir, pas d’approuver', () => {
+    const prompt = merge();
+    expect(prompt).toContain('try to disprove each finding');
+    for (const verdict of ['**réfuté**', '**confirmé**', '**non tranché**']) expect(prompt).toContain(verdict);
+  });
+
+  /** La consigne qui faisait publier les doutes ne doit pas survivre à côté. */
+  it('ne lui dit plus de garder un doute sous « À corriger »', () => {
+    expect(merge()).not.toContain('stays under « À corriger »');
+    expect(merge()).toContain('it does not go in the report');
+    expect(merge({ softSections: true })).toContain('it goes under « À vérifier »');
+  });
+
+  /** Ce qu'un extrait ne montre pas n'est pas une preuve : le retrait n'y est pas. */
+  it('lui interdit de démentir sur une absence', () => {
+    expect(merge()).toContain('What an excerpt does NOT show refutes nothing');
+    expect(merge()).toContain('AFTER the change');
+  });
+
+  it('réclame le tri avant le rapport, que l’extraction coupe à « ## Verdict »', () => {
+    const prompt = merge();
+    expect(prompt.indexOf('## Tri')).toBeGreaterThan(-1);
+    expect(prompt.indexOf('## Tri')).toBeLessThan(prompt.lastIndexOf('## Verdict'));
+    expect(prompt).toContain('exactly these three sections');
+  });
+
+  it('garde l’ancien prompt, sans tri ni verdicts, quand rien n’a pu être lu', () => {
+    const prompt = merge({ evidence: false });
+    expect(prompt).toContain('**You do not have the code.**');
+    expect(prompt).not.toContain('## Tri');
+    expect(prompt).not.toContain('réfuté');
+  });
+
+  it('joint les extraits après les trouvailles, et ce que la CI vérifie déjà', () => {
+    const prompt = buildMergeUserPrompt(META, [{ pass: pass('data'), findings: '- F1 [doute] x' }], {
+      facts: { today: '2026-12-31', ci: ['pnpm test'] },
+      evidence: '# What the repository says\n\nEXTRAIT',
+    });
+    expect(prompt.indexOf('EXTRAIT')).toBeGreaterThan(prompt.indexOf('- F1 [doute] x'));
+    expect(prompt).toContain('« pnpm test »');
+    expect(prompt).toContain('Drop a finding that only doubts what these settle');
+  });
+});
+
+describe('ce qu’une passe doit nommer pour qu’un script tranche', () => {
+  it('réclame une ligne « voir » qui désigne un fichier ou un symbole', () => {
+    const prompt = buildPassSystemPrompt(pass('regression'), OPTIONS, true);
+    expect(prompt).toContain('voir : `chemin/autre.ts:40-60`, `nomDuSymbole`');
+    expect(prompt).toContain('never a question');
+  });
+
+  /** « The caller's side » renvoyait aux fichiers importés, soit l'autre sens. */
+  it('envoie la passe régression vers les appelants, pas vers les imports', () => {
+    const { objective } = pass('regression');
+    expect(objective).toContain('« Call sites » section');
+    expect(objective).not.toContain('what the changed files import');
   });
 });

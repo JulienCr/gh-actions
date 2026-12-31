@@ -136,7 +136,7 @@ Seul `pr` est obligatoire.
 | `effort` | `balanced` | Ampleur des coupes dans ce qui est envoyé : `full`, `balanced`, `lean`. Voir ci-dessous. |
 | `passes` | `''` | Passes à lancer (`regression`, `doctrine`, `data`), une par ligne. Vide : `effort` décide. |
 | `thinking` | `max` | Effort de raisonnement des trois passes : `low`, `medium`, `high`, `max`, `off`. Un modèle qui refuse est relancé sans, un niveau refusé au défaut du modèle. ⚠️ `off` ne coupe rien sur GLM 5.3 et suivants, dont le minimum est `low`. |
-| `merge-thinking` | `low` | Idem pour la fusion, qui trie sans avoir le code sous les yeux. `high` quand le mix est écarté. |
+| `merge-thinking` | `low` | Idem pour la fusion, qui confronte les trouvailles à des extraits du dépôt puis trie. `high` quand le mix est écarté. |
 | `temperature` | `1` | **Ne pas mettre 0** : voir ci-dessous. |
 | `seed` | `1` | Graine, pour que deux lectures du même diff se ressemblent. `off` rend sa variance au modèle. |
 | `doctrine` | voir ci-dessous | Fichiers de conventions injectés dans le prompt, un chemin par ligne. |
@@ -147,7 +147,7 @@ Seul `pr` est obligatoire.
 | `budget-chars` | `500000` | Plafond du contenu intégral des fichiers **touchés**. |
 | `per-file-chars` | `80000` | Plafond par fichier. |
 | `window-min-lines` | selon le cran | Taille à partir de laquelle un fichier part par extraits. `0` : jamais. |
-| `imports-budget-chars` | `300000` | Plafond des fichiers **importés**, joints en contexte. `0` : aucun. `120000` au cran `lean`. |
+| `imports-budget-chars` | `300000` | Plafond de ce qui est **importé**, joint en contexte. `0` : ni imports, ni usages des symboles modifiés. `120000` au cran `lean`. |
 | `timeout-minutes` | `15` | Délai d'**une** requête. Le mur du job vaut « la plus longue chaîne en cache, plus la fusion » ; voir ci-dessous. |
 | `max-output-tokens` | *(vide)* | Plafond de tokens de **sortie** d'une requête ; `budget-chars` borne l'entrée. Vide : le plafond du modèle. Le poser borne ce que coûte un appel qui part en boucle de raisonnement. |
 | `dry-run` | `false` | `true` : la review part dans les logs, rien n'est posté. |
@@ -214,7 +214,7 @@ supplémentaire au-delà de `pull-requests: write`, déjà requise pour poster.
 Les quatre appels d'une review ne demandent pas le même modèle. « Régression fonctionnelle » trace
 des appelants et des chemins d'erreur : c'est une recherche, et la valeur de GLM-5.2 y a été observée
 sur de vraies PR ; GLM-5.4, qui lui succède au même tarif, n'y a pas encore été mesuré. « Doctrine du dépôt » applique des règles écrites qu'elle a sous les yeux. La
-fusion trie une trentaine de puces **sans avoir le code**. Payer les quatre au même tarif revient à
+fusion confronte une trentaine de puces à des extraits déjà choisis. Payer les quatre au même tarif revient à
 payer trois fois pour une profondeur dont une seule se sert.
 
 Trois appels sur quatre partent donc sur `deepseek-v4.1-flash:1214-cloud`, **sans rien configurer** :
@@ -366,14 +366,15 @@ déclaré dans le pied de page du commentaire.
 | | `full` | `balanced` (défaut) | `lean` |
 | --- | --- | --- | --- |
 | Fichiers touchés | entiers | par extraits au-delà de 250 lignes | par extraits au-delà de 120 lignes |
-| Fichiers importés | aux trois passes | pas à « doctrine » | à « régression » seule, budget 120 000 |
+| Fichiers importés | entiers, aux trois passes | déclarations nommées par le diff, pas à « doctrine » | idem, à « régression » seule, budget 120 000 |
+| Usages des symboles modifiés | aux trois passes | pas à « doctrine » | à « régression » seule |
 | Passes | les trois | une passe qu'une PR ne peut pas déclencher n'est pas lancée | idem |
 | `thinking` | inchangé | inchangé | deux crans plus bas sur « doctrine », un sur « données » |
 
-`full` reproduit le comportement d'avant ce réglage, à deux exceptions près qui valent à tous les
-crans : les doublons purs ne partent plus (contenu d'un fichier seulement renommé, corps du diff
+`full` reproduit le comportement d'avant ce réglage, à trois exceptions près qui valent à tous les
+crans : [les usages des symboles modifiés](#ce-qui-est-envoyé-au-modèle) s'ajoutent, les doublons purs ne partent plus (contenu d'un fichier seulement renommé, corps du diff
 d'un fichier neuf dont le contenu numéroté suit), et la passe « doctrine » ne tourne pas sans
-doctrine. Aucune de ces deux coupes ne retire au modèle quoi que ce soit qu'il n'ait déjà.
+doctrine. Aucune de ces coupes ne retire au modèle quoi que ce soit qu'il n'ait déjà.
 
 Deux garde-fous que le cran ne lève jamais. **La passe « données et accès » tourne toujours** : un
 README fuit une clé aussi bien qu'un `.ts`, et une doc d'API publie un endpoint interne. Une
@@ -463,7 +464,9 @@ pr-review 154 --replay-merge "${TMPDIR:-/tmp}/pr-154.dump" --merge-model deepsee
 Le `gh pr checkout` d'abord : `--dry-run` ne fait que **prévenir** quand le contenu lu ne
 correspond pas à la tête de la PR, il ne checkoute rien lui-même. Le dump s'écrit hors du dépôt
 pour qu'un `git add -A` ne puisse jamais le commettre. Les appels suivants relisent ce dump et
-n'appellent que la fusion, avec exactement le même prompt que `review()` aurait construit.
+n'appellent que la fusion, avec exactement le même prompt que `review()` aurait construit : les
+extraits joints aux trouvailles sont relus sur le disque, donc le checkout sert aussi au rejeu.
+Ailleurs que sur la tête de la PR, la fusion est rejouée sans eux, et le pied de page le dit.
 `--merge-model` et `--merge-thinking` valent aussi hors rejeu : ce sont les mêmes réglages que
 les inputs `merge-model` / `merge-thinking`, avec la priorité de la ligne de commande.
 
@@ -493,6 +496,10 @@ DeepSeek. Une review agentique resterait hors de portée pour autant : elle renv
 **grossit** à chaque tour, là où deux passes partagent un socle figé. Le cache amortit la
 répétition, pas l'accumulation.
 
+L'essentiel du bénéfice, ouvrir le bon fichier au bon moment, s'obtient sans la boucle : une passe
+nomme ce qui trancherait son doute, un script l'ouvre, et la fusion lit la réponse. Voir
+[La fusion cherche à démentir](#la-fusion-cherche-à-démentir).
+
 À rouvrir le jour où le mode agentique tournera chez un provider dont le cache couvre aussi les
 tours intermédiaires.
 
@@ -520,10 +527,10 @@ Trois lectures indépendantes tournent donc sur le même contexte, avec un seul 
 2. **Doctrine du dépôt** : ce que disent `CLAUDE.md` et consorts, et rien d'autre.
 3. **Données et accès** : frontières de rôle, secrets, données personnelles.
 
-Une quatrième requête les fusionne : elle déduplique, arbitre les sévérités, applique
-`max-findings` et rédige les cinq rubriques. **Elle ne reçoit pas le code**, et son prompt le lui
-dit : son travail est de trier, pas de relire, et un modèle qui complète de mémoire une trouvaille
-trop courte l'invente.
+Une quatrième requête les fusionne : elle [cherche à les démentir](#la-fusion-cherche-à-démentir),
+déduplique, arbitre les sévérités, applique `max-findings` et rédige les rubriques. Elle ne reçoit
+pas tout le code, seulement les extraits que les trouvailles citent, et son prompt le lui dit : un
+modèle qui complète de mémoire une trouvaille trop courte l'invente.
 
 Ce que ça coûte : le contexte part trois fois, et une fois seulement là où le cache de préfixe le
 rejoue (voir [Le mix par passe](#le-mix-par-passe)). Ce que ça évite : un axe expédié parce que deux
@@ -533,6 +540,44 @@ la somme des passes, d'où le `timeout-minutes: 40` de l'exemple.
 Une passe qui échoue n'annule pas les autres : deux lectures sur trois valent mieux que rien, et le
 pied de page du commentaire dit laquelle manque. Si c'est la fusion qui échoue, les trouvailles
 brutes sont postées telles quelles, sans tri, plutôt que jetées.
+
+### La fusion cherche à démentir
+
+La fusion triait sans voir le code. Relevé sur les huit derniers rapports de ce dépôt (PR 12 à 19) :
+sur 58 trouvailles publiées comme actionnables, 30 étaient des doutes, et 13 de ceux-là étaient
+démentis par un fichier présent sur le runner. Ne pouvant ni confirmer ni écarter, elle publiait la
+question. La PR 17 n'a reçu qu'une trouvaille, un import « peut-être oublié » qui était ligne 82.
+
+Entre les passes et la fusion, un script ouvre donc le dépôt. Aucun appel n'est ajouté :
+
+1. Une passe qui n'a pas pu voir quelque chose ajoute une ligne « voir : » sous sa puce, avec le
+   fichier et les lignes, ou le nom du symbole, qui trancheraient.
+2. Le script numérote les trouvailles et joint vingt-cinq lignes de part et d'autre de chaque
+   citation, puis ce que « voir » demande : la plage, la définition du symbole, la liste de ses
+   usages. Il dit aussi ce qu'il n'a pas pu montrer, et pourquoi.
+3. La fusion tente de **démentir** chaque trouvaille. Démentie, elle tombe. Confirmée, elle est
+   écrite comme un fait. Non tranchée, elle reste si la passe l'affirmait ; si ce n'était qu'un
+   doute, elle va sous « À vérifier » quand `soft-sections` est allumé, et sort du rapport sinon.
+
+Démentir et non approuver : un modèle à qui on demande si une trouvaille est juste lui donne
+raison. Et ce qu'un extrait ne montre pas ne dément rien : il montre le fichier **après** le
+changement, donc jamais ce que la PR a retiré.
+
+Le pied de page compte les trouvailles démenties, confirmées et non tranchées, et la ligne
+`::stats::` aussi, sous `triage`. Une review qui n'a rien pu confronter le dit.
+
+Ce que ça pèse, rejoué sur ces huit rapports : 750 à 5 400 tokens pour les seules citations, jusqu'à
+11 700 avec trois symboles par puce, 14 000 au plafond. ⚠️ L'effet sur les rapports eux-mêmes n'est
+pas encore mesuré. Ce qui l'est : sur onze doutes rejoués avec une ligne « voir » écrite à la main,
+l'extrait joint contient chaque fois la ligne qui tranche. Reste à voir ce que les passes y écrivent.
+
+Deux garde-fous. Les chemins viennent d'un modèle qui a lu le texte de l'auteur de la PR : seuls les
+fichiers **suivis par git** sont ouverts, jamais `.git/config`, qui porte le jeton du job, ni la cible
+d'un lien symbolique qui sort du dépôt. Et sur un checkout qui n'est pas la tête de la PR, rien n'est
+joint : les lignes d'un autre commit démentiraient des trouvailles justes.
+
+Conséquence à connaître : un `merge-provider` différent des autres reçoit désormais ces extraits de
+code, là où il ne recevait que des puces.
 
 ### Ce que le modèle est censé rendre
 
@@ -546,8 +591,7 @@ humain ou l'agent qui reprend la PR, pas chez le modèle qui les a écrites.
 
 Les passes de lecture, elles, continuent de produire suggestions et doutes quel que soit
 l'input. La fusion en a besoin pour arbitrer une sévérité : une « suggestion » qui s'avère
-perdre des données remonte en « Bloquant », et un « bloquant » qui repose sur une hypothèse
-invérifiable descend en « À vérifier ». Éteindre les rubriques molles ne change que ce qui est
+perdre des données remonte en « Bloquant », et un doute que le dépôt confirme devient un constat. Éteindre les rubriques molles ne change que ce qui est
 publié. Le prompt interdit d'ailleurs de sauver une trouvaille molle en la promouvant, sans
 quoi on aurait troqué du bruit contre une inflation de sévérité, qui coûte plus cher.
 
@@ -579,11 +623,28 @@ Le diff **et** le contenu intégral des fichiers touchés, lignes numérotées. 
 montre pas le voisinage, et c'est le voisinage qui dit si une chaîne française est de l'éditorial
 en dur ou un libellé technique, ou si une requête franchit une frontière de rôle.
 
-S'y ajoutent, dans une section à part, **les fichiers que ceux-là importent**. Sans eux, un doute
-légitime sur un appelant ne pouvait que finir sous « À vérifier » : « l'enum `OrderStatus`
-couvre-t-il bien ces six valeurs ? », « `truncate` compte-t-il des caractères ou des octets ? ».
-Avec le fichier sous les yeux, c'est une trouvaille ou ce n'est rien. La place était là : une PR
-réelle envoyait 92 000 tokens pour une fenêtre de 976 000.
+S'y ajoutent deux sections à part. D'abord **ce que ces fichiers importent**. Sans cela, un doute
+légitime ne pouvait que finir sous « À vérifier » : « l'enum `OrderStatus` couvre-t-il bien ces six
+valeurs ? », « `truncate` compte-t-il des caractères ou des octets ? ». Avec la déclaration sous les
+yeux, c'est une trouvaille ou ce n'est rien. Seules partent les déclarations exportées que le diff
+nomme, sauf au cran `full` ; un fichier que l'action ne sait pas lire (JSON, CSS, barrel, CommonJS)
+part entier.
+
+Ensuite **les usages de ce que la PR change**. Une signature modifiée casse ceux qui l'appellent, pas
+ce qu'elle importe, et c'est pourtant vers les imports que la passe « régression » était renvoyée.
+Une recherche dans les fichiers suivis par git trouve chaque usage d'un export modifié ou retiré, et
+joint les huit lignes qui l'entourent, sauf s'il est déjà visible plus haut. JavaScript et TypeScript
+seulement, par expressions régulières : un alias de paquet ou un ré-export lui échappe.
+
+Mesuré en rejouant onze PR de ce dépôt, sur le contexte des passes qui reçoivent ces sections :
+744 600 tokens avant, 562 500 après, soit **-24,5 %**, de 0 à -67 % selon la PR. Les imports entiers
+pesaient 25 000 tokens par passe sur les sept PR de retouche, dont 1 600 de déclarations nommées par
+le diff, alors que 39 % des usages des symboles modifiés n'étaient montrés nulle part.
+
+Avant le diff, trois faits que le runner connaît déjà : la date, les fichiers exclus, et ce que la CI
+exécute sur chaque PR, lu dans `.github/workflows/`. Un test qui échouerait peut-être, ou un bundle
+peut-être périmé, n'est pas une trouvaille quand un job le vérifie ; quatre rapports de ce dépôt
+l'avaient publié.
 
 Un seul niveau d'import, les chemins relatifs et le préfixe `@/` (tenté sur `src/`, la racine, puis
 `app/`). Ce n'est pas un résolveur de modules : un `tsconfig.json` n'est pas lu, et **une

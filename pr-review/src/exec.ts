@@ -8,7 +8,7 @@
  * branche est cassé, c'est-à-dire précisément quand une review sert.
  */
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -24,6 +24,19 @@ export async function run(command: string, args: string[]): Promise<string> {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`« ${command} ${args.slice(0, 3).join(' ')} … » a échoué : ${message}`);
   }
+}
+
+/**
+ * Synchronous variant, for the local `git` calls that pure modules receive as
+ * injected functions. The error is left as is: its `status` tells « no match »
+ * from a failure.
+ */
+export function runSync(command: string, args: string[]): string {
+  return execFileSync(command, args, {
+    encoding: 'utf-8',
+    maxBuffer: MAX_BUFFER,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
 }
 
 /**

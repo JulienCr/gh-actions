@@ -117,8 +117,8 @@ export const DEFAULTS = {
   /**
    * Effort de raisonnement de la fusion, plus bas que celui des passes.
    *
-   * Les passes lisent quatre-vingt-dix kilo-octets de code, la fusion trie une
-   * trentaine de puces sans avoir le code sous les yeux : `max` n'y achèterait
+   * Les passes lisent quatre-vingt-dix kilo-octets de code, la fusion confronte
+   * une trentaine de puces à quelques extraits déjà choisis : `max` n'y achèterait
    * que de la latence. Les passes tournant en parallèle, elles coûtent le temps
    * d'une seule, et c'est la fusion qui s'ajoute au mur du job.
    */
@@ -189,7 +189,7 @@ const CHEAP_MODEL: Record<string, string> = {
  * Regression stays on GLM: its value there was observed with GLM-5.2, and
  * GLM-5.4 has not been measured yet. Data keeps
  * `high`; escalation path is `data-model: deepseek-v4-pro`, still distinct.
- * Merge sorts bullets with no code in view, so `low`. Doctrine runs without
+ * Merge checks bullets against excerpts picked for it, then sorts: `low`. Doctrine runs without
  * reasoning (`false`): `high` exhausted its output budget in 9/10 measured
  * runs, `medium` didn't help, and the existing `false` replay delivered.
  */

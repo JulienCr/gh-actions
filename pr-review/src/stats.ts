@@ -193,6 +193,8 @@ export interface InputBreakdown {
   touched: number;
   /** Contenu des fichiers joints parce qu'un fichier touché les importe. */
   imported: number;
+  /** Lines around the uses of what the PR changes. */
+  callSites: number;
   /** Le reste du prompt : titre, description, liste des fichiers, consignes. */
   meta: number;
 }
@@ -259,13 +261,14 @@ export function renderBreakdown(calls: CallStat[], blocks: InputBreakdown): stri
  * petit qu'il n'est pour celle qui le reçoit, et on couperait au mauvais endroit.
  */
 function describeBlocks(blocks: InputBreakdown): string {
-  const total = blocks.system + blocks.diff + blocks.touched + blocks.imported + blocks.meta;
+  const total = blocks.system + blocks.diff + blocks.touched + blocks.imported + blocks.callSites + blocks.meta;
   if (total === 0) return 'rien';
   const share = (value: number) => `${Math.round((value / total) * 100)} %`;
   return [
     `diff ${share(blocks.diff)}`,
     `fichiers touchés ${share(blocks.touched)}`,
     `imports ${share(blocks.imported)}`,
+    `appelants ${share(blocks.callSites)}`,
     `système ${share(blocks.system)}`,
     `reste ${share(blocks.meta)}`,
   ].join(' · ');
@@ -284,6 +287,19 @@ export interface StatsPayload {
   blocks: InputBreakdown;
   /** Raw findings per pass: the only quality measure that matters. */
   findings: Record<string, string>;
+  /**
+   * How the findings fared against the repository, in counts.
+   *
+   * `null`: they were not checked. Counts only, in CI too: they quote nothing.
+   */
+  triage?: TriageCounts | null;
+}
+
+export interface TriageCounts {
+  findings: number;
+  refuted: number;
+  confirmed: number;
+  unsettled: number;
 }
 
 /**

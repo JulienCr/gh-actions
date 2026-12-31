@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { NO_CALL_SITES } from '../src/callers';
 import type { AssembledContext } from '../src/context';
 import type { PrMeta } from '../src/gh';
 import { buildPreamble, buildUserPrompt, type PromptOptions } from '../src/prompt';
@@ -23,7 +24,9 @@ const CONTEXT: AssembledContext = {
   imported: [],
   skipped: ['pnpm-lock.yaml'],
   omitted: [],
-    windowed: [],
+  windowed: [],
+  trimmedImports: 0,
+  callSites: NO_CALL_SITES,
 };
 
 const preamble = (over: Partial<PromptOptions> = {}) =>
@@ -142,6 +145,8 @@ describe('la stabilité du préfixe partagé', () => {
       skipped: [],
       omitted: [],
       windowed: [],
+      trimmedImports: 0,
+      callSites: NO_CALL_SITES,
     });
 
   it('désigne les sections fournies sans dépendre de leur nombre', () => {
@@ -167,5 +172,73 @@ describe('la stabilité du préfixe partagé', () => {
     expect(build([{ path: 'src/b.ts', numbered: '1| b' }])).toBe(
       build([{ path: 'src/b.ts', numbered: '1| b' }]),
     );
+  });
+});
+
+describe('les usages de ce que la PR change', () => {
+  const callSites = {
+    files: [{ path: 'src/cart.ts', numbered: '32| price(3);', windowed: true }],
+    hidden: 0,
+  };
+
+  it('les range en dernier, et dit d’y chercher une casse', () => {
+    const prompt = buildUserPrompt(META, {
+      ...CONTEXT,
+      imported: [{ path: 'src/lib/format.ts', numbered: '1| x' }],
+      callSites,
+    });
+    expect(prompt.indexOf('## Call sites of what this PR changes')).toBeGreaterThan(
+      prompt.indexOf('## Context files'),
+    );
+    expect(prompt).toContain('32| price(3);');
+    // La fusion écarte une trouvaille qui ne porte pas sur un fichier de la PR.
+    expect(prompt).toContain('cite the changed file first');
+  });
+
+  it('dit combien d’usages sont restés dehors', () => {
+    expect(buildUserPrompt(META, { ...CONTEXT, callSites: { ...callSites, hidden: 4 } })).toContain(
+      '4 more use(s) were found and left out',
+    );
+  });
+
+  it('n’ouvre pas la section sans usage à montrer', () => {
+    expect(buildUserPrompt(META, CONTEXT)).not.toContain('Call sites');
+  });
+
+  /** La propriété que le cache exploite tient aussi avec cette section. */
+  it('garde le prompt sans contexte préfixe STRICT de celui qui en a', () => {
+    const avec = buildUserPrompt(META, { ...CONTEXT, callSites });
+    expect(avec.startsWith(buildUserPrompt(META, CONTEXT))).toBe(true);
+  });
+});
+
+describe('les imports réduits à ce que le diff nomme', () => {
+  const imported = (windowed: boolean) =>
+    buildUserPrompt(META, {
+      ...CONTEXT,
+      imported: [{ path: 'src/lib/format.ts', numbered: '1| x', ...(windowed ? { windowed } : {}) }],
+    });
+
+  it('annonce l’extrait, et interdit de conclure de ses trous', () => {
+    expect(imported(true)).toContain('### src/lib/format.ts (excerpt: only the declarations the diff names)');
+    expect(imported(true)).toContain('conclude nothing from it');
+  });
+
+  it('ne parle pas d’extrait quand le fichier est entier', () => {
+    expect(imported(false)).not.toContain('excerpt');
+  });
+});
+
+describe('ce que le runner sait déjà', () => {
+  const facts = { today: '2026-12-31', ci: ['pnpm test'] };
+
+  it('le dit avant le diff, à toutes les passes', () => {
+    const prompt = buildUserPrompt(META, CONTEXT, facts);
+    expect(prompt.indexOf('« pnpm test »')).toBeGreaterThan(-1);
+    expect(prompt.indexOf('« pnpm test »')).toBeLessThan(prompt.indexOf('## Diff'));
+  });
+
+  it('n’ajoute rien quand on ne lui a rien donné', () => {
+    expect(buildUserPrompt(META, CONTEXT)).not.toContain('already known');
   });
 });

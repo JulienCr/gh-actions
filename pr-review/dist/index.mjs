@@ -1,8 +1,46 @@
 #!/usr/bin/env node
 
 // pr-review/src/index.ts
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync as readFileSync2 } from "node:fs";
+import { join as join2 } from "node:path";
+
+// pr-review/src/excerpts.ts
+function splitLines(content) {
+  const lines = content.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+var gutter = (line, width) => `${String(line).padStart(width, " ")}| `;
+function numberLines(content) {
+  const lines = splitLines(content);
+  const width = String(lines.length).length;
+  return lines.map((line, index) => `${gutter(index + 1, width)}${line}`).join("\n");
+}
+function mergeRanges(ranges, joinGap, lastLine) {
+  const clamped = ranges.map((range) => ({ start: Math.max(1, range.start), end: Math.min(lastLine, range.end) })).filter((range) => range.start <= range.end).sort((a, b) => a.start - b.start);
+  const merged = [];
+  for (const range of clamped) {
+    const last = merged[merged.length - 1];
+    if (last && range.start - last.end - 1 <= joinGap) last.end = Math.max(last.end, range.end);
+    else merged.push({ ...range });
+  }
+  return merged;
+}
+var gap = (from, to) => `==== lines ${from}-${to} of this file were NOT given to you (${to - from + 1} lines) ====`;
+function renderRanges(lines, ranges) {
+  const width = String(lines.length).length;
+  const out = [];
+  let cursor = 1;
+  for (const range of ranges) {
+    if (range.start > cursor) out.push(gap(cursor, range.start - 1));
+    for (let line = range.start; line <= range.end; line += 1) {
+      out.push(`${gutter(line, width)}${lines[line - 1]}`);
+    }
+    cursor = range.end + 1;
+  }
+  if (cursor <= lines.length) out.push(gap(cursor, lines.length));
+  return out.join("\n");
+}
 
 // pr-review/src/imports.ts
 var EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"];
@@ -80,10 +118,10 @@ function resolveImport(fromPath, specifier, exists) {
   }
   return null;
 }
-function collectImports(sources, options) {
-  const seen = new Set(sources.map((source) => source.path));
+function collectImports(sources2, options) {
+  const seen = new Set(sources2.map((source) => source.path));
   const collected = [];
-  for (const source of sources) {
+  for (const source of sources2) {
     for (const specifier of extractImports(source.content)) {
       const resolved = resolveImport(source.path, specifier, options.exists);
       if (resolved === null || seen.has(resolved)) continue;
@@ -93,6 +131,195 @@ function collectImports(sources, options) {
     }
   }
   return collected;
+}
+
+// pr-review/src/symbols.ts
+var SCRIPT = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/i;
+var isScript = (path) => SCRIPT.test(path);
+var TOP_LEVEL = /^(export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|const\s+enum|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/;
+var EXPORT_LIST = /^export\s+(?:type\s+)?\{([^}]*)\}(?!\s*from\b)/gm;
+var NEXT_STATEMENT = /^(?:export|import|declare|abstract|async|function|const|let|var|class|interface|type|enum|namespace|\/\*|\/\/|@)/;
+function endOf(lines, from) {
+  if (/;\s*$/.test(lines[from])) return from;
+  for (let index = from + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (/^[)}\]]/.test(line) && !/[{([]\s*$|=>\s*$/.test(line)) return index;
+    if (NEXT_STATEMENT.test(line)) {
+      let last = index - 1;
+      while (last > from && lines[last].trim() === "") last -= 1;
+      return last;
+    }
+  }
+  return lines.length - 1;
+}
+function declarations(content) {
+  const lines = content.split("\n");
+  const listed = /* @__PURE__ */ new Set();
+  for (const match of content.matchAll(EXPORT_LIST)) {
+    for (const entry of match[1].split(",")) {
+      const name = entry.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim();
+      if (name) listed.add(name);
+    }
+  }
+  const found = [];
+  lines.forEach((text, index) => {
+    const match = TOP_LEVEL.exec(text);
+    if (!match) return;
+    let start = index;
+    while (start > 0 && /^(?:\s\*|\/\*|\/\/|@)/.test(lines[start - 1])) start -= 1;
+    const name = match[2];
+    found.push({
+      name,
+      exported: match[1] !== void 0 || listed.has(name),
+      start: start + 1,
+      line: index + 1,
+      end: endOf(lines, index) + 1
+    });
+  });
+  return found;
+}
+function changedLines(chunkBody) {
+  const touched = /* @__PURE__ */ new Set();
+  let cursor = 0;
+  let inHunk = false;
+  for (const line of chunkBody.split("\n")) {
+    const header = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (header) {
+      cursor = Number(header[1]);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("+")) {
+      touched.add(cursor);
+      cursor += 1;
+    } else if (line.startsWith("-")) touched.add(Math.max(1, cursor));
+    else if (line.startsWith(" ")) cursor += 1;
+  }
+  return [...touched].sort((a, b) => a - b);
+}
+function changedExports(content, chunkBody) {
+  const touched = changedLines(chunkBody);
+  const declared = declarations(content);
+  const names = new Set(
+    declared.filter((entry) => entry.exported).filter((entry) => touched.some((line) => line >= entry.line && line <= entry.end)).map((entry) => entry.name)
+  );
+  const still = new Set(declared.map((entry) => entry.name));
+  for (const line of chunkBody.split("\n")) {
+    if (!line.startsWith("-") || line.startsWith("---")) continue;
+    const match = TOP_LEVEL.exec(line.slice(1));
+    if (match?.[1] !== void 0 && !still.has(match[2])) names.add(match[2]);
+  }
+  return [...names];
+}
+var MAX_DECLARATION_LINES = 80;
+function usedDeclarations(path, content, text) {
+  if (!isScript(path)) return null;
+  const exported = declarations(content).filter((entry) => entry.exported);
+  if (exported.length === 0) return null;
+  return exported.filter((entry) => mentions(text, entry.name)).map((entry) => ({
+    start: entry.start,
+    end: Math.min(entry.end, entry.line + MAX_DECLARATION_LINES - 1)
+  }));
+}
+function mentions(text, name) {
+  let from = 0;
+  for (; ; ) {
+    const at = text.indexOf(name, from);
+    if (at === -1) return false;
+    const before = text[at - 1] ?? " ";
+    const after = text[at + name.length] ?? " ";
+    if (!/[\w$]/.test(before) && !/[\w$]/.test(after)) return true;
+    from = at + name.length;
+  }
+}
+var IMPORT_LINE = /^(?:import\b|from\s+\S+\s+import\b|\}\s*from\b|export\s+(?:\*|\{[^}]*\})\s*from\b|use\s|using\s|#include\b|(?:const|let|var)\s.*\brequire\()/;
+var MAX_IMPORT_LINES = 200;
+function importBlockEnd(lines) {
+  let last = 0;
+  for (let index = 0; index < Math.min(lines.length, MAX_IMPORT_LINES); index += 1) {
+    if (IMPORT_LINE.test(lines[index])) last = index + 1;
+  }
+  return last;
+}
+
+// pr-review/src/callers.ts
+var NO_CALL_SITES = { files: [], hidden: 0 };
+var PAD = 8;
+var TEST_FILE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.\w+$/;
+function visibleLines(files) {
+  const seen = /* @__PURE__ */ new Map();
+  for (const file of files) {
+    const lines = seen.get(file.path) ?? /* @__PURE__ */ new Set();
+    for (const match of file.numbered.matchAll(/^\s*(\d+)\| /gm)) lines.add(Number(match[1]));
+    seen.set(file.path, lines);
+  }
+  return seen;
+}
+var isMention = (text) => /^\s*(?:\*|\/\/|\/\*)/.test(text) || /^\s*(?:import|export)\s*(?:type\s*)?[{*]/.test(text);
+function collectCallSites(options) {
+  const { changed, readFile, exists, isExcluded, budgetChars } = options;
+  const words = [...new Set([...changed.values()].flat())];
+  if (words.length === 0 || budgetChars <= 0) return NO_CALL_SITES;
+  const byPath = /* @__PURE__ */ new Map();
+  for (const site of options.search(words) ?? []) {
+    if (!isScript(site.path) || isExcluded(site.path) || isMention(site.text)) continue;
+    const sites = byPath.get(site.path);
+    if (sites) sites.push(site);
+    else byPath.set(site.path, [site]);
+  }
+  const visible = visibleLines(options.shown);
+  const paths = [...byPath.keys()].sort(
+    (a, b) => Number(TEST_FILE.test(a)) - Number(TEST_FILE.test(b)) || (a < b ? -1 : 1)
+  );
+  const files = [];
+  let hidden = 0;
+  let used = 0;
+  for (const path of paths) {
+    const content = readFile(path);
+    if (content === null) continue;
+    const reachable = namesReachable(path, content, changed, exists);
+    if (reachable.length === 0) continue;
+    const lines = splitLines(content);
+    const head = importBlockEnd(lines);
+    const missing = byPath.get(path).filter((site) => site.line > head && !visible.get(path)?.has(site.line)).filter((site) => reachable.some((name) => usesName(site.text, name)));
+    if (missing.length === 0) continue;
+    const kept = [];
+    let rendered = "";
+    for (const site of missing) {
+      const next = mergeRanges(
+        [...kept, { start: site.line - PAD, end: site.line + PAD }],
+        PAD,
+        lines.length
+      );
+      const text = renderRanges(lines, next);
+      if (used + text.length > budgetChars) {
+        hidden += 1;
+        continue;
+      }
+      kept.splice(0, kept.length, ...next);
+      rendered = text;
+    }
+    if (kept.length === 0) continue;
+    used += rendered.length;
+    files.push({ path, numbered: rendered, windowed: true });
+  }
+  return { files, hidden };
+}
+function namesReachable(path, content, changed, exists) {
+  const names = new Set(changed.get(path) ?? []);
+  for (const specifier of extractImports(content)) {
+    const resolved = resolveImport(path, specifier, exists);
+    if (resolved !== null) for (const name of changed.get(resolved) ?? []) names.add(name);
+  }
+  return [...names];
+}
+function usesName(text, name) {
+  const escaped = name.replace(/\$/g, "\\$");
+  if (!new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`).test(text)) return false;
+  return !new RegExp(
+    `^\\s*(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:function\\*?|const|let|var|class|interface|type|enum)\\s+${escaped}(?![\\w$])`
+  ).test(text);
 }
 
 // pr-review/src/context.ts
@@ -156,17 +383,6 @@ function foldAddedFiles(diff, folded) {
     return [...lines.slice(0, firstHunk), FOLDED_NOTE].join("\n");
   }).join("\n");
 }
-function splitLines(content) {
-  const lines = content.split("\n");
-  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-  return lines;
-}
-var gutter = (line, width) => `${String(line).padStart(width, " ")}| `;
-function numberLines(content) {
-  const lines = splitLines(content);
-  const width = String(lines.length).length;
-  return lines.map((line, index) => `${gutter(index + 1, width)}${line}`).join("\n");
-}
 var HUNK = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 function changedRanges(chunkBody) {
   const ranges = [];
@@ -180,23 +396,14 @@ function changedRanges(chunkBody) {
   }
   return ranges;
 }
-function mergeRanges(ranges, joinGap, lastLine) {
-  const clamped = ranges.map((range) => ({ start: Math.max(1, range.start), end: Math.min(lastLine, range.end) })).filter((range) => range.start <= range.end).sort((a, b) => a.start - b.start);
-  const merged = [];
-  for (const range of clamped) {
-    const last = merged[merged.length - 1];
-    if (last && range.start - last.end - 1 <= joinGap) last.end = Math.max(last.end, range.end);
-    else merged.push({ ...range });
-  }
-  return merged;
-}
-var gap = (from, to) => `==== lines ${from}-${to} of this file were NOT given to you (${to - from + 1} lines) ====`;
 function windowFile(content, ranges, options) {
   const lines = splitLines(content);
   if (ranges.length === 0 || lines.length < options.minLines) return null;
   const windows = mergeRanges(
     [
-      { start: 1, end: options.head },
+      // Sans la fin du bloc d'imports, un import bien présent ligne 82 se lit
+      // comme un import oublié : c'est arrivé, et la review l'a publié.
+      { start: 1, end: Math.max(options.head, importBlockEnd(lines)) },
       ...ranges.map((range) => ({ start: range.start - options.pad, end: range.end + options.pad }))
     ],
     options.joinGap,
@@ -204,18 +411,7 @@ function windowFile(content, ranges, options) {
   );
   const kept = windows.reduce((total, window) => total + window.end - window.start + 1, 0);
   if (kept > lines.length * options.maxCoverage) return null;
-  const width = String(lines.length).length;
-  const out = [];
-  let cursor = 1;
-  for (const window of windows) {
-    if (window.start > cursor) out.push(gap(cursor, window.start - 1));
-    for (let line = window.start; line <= window.end; line += 1) {
-      out.push(`${gutter(line, width)}${lines[line - 1]}`);
-    }
-    cursor = window.end + 1;
-  }
-  if (cursor <= lines.length) out.push(gap(cursor, lines.length));
-  return out.join("\n");
+  return renderRanges(lines, windows);
 }
 function assembleContext({
   rawDiff,
@@ -224,11 +420,14 @@ function assembleContext({
   exists,
   isSkipped,
   budget,
-  window = null
+  window = null,
+  trimImports = false,
+  search
 }) {
   const { diff, skipped } = filterDiff(rawDiff, isSkipped);
-  const ranges = new Map(splitDiffByFile(diff).map((chunk) => [chunk.path, changedRanges(chunk.body)]));
-  const sources = [];
+  const chunks = splitDiffByFile(diff);
+  const ranges = new Map(chunks.map((chunk) => [chunk.path, changedRanges(chunk.body)]));
+  const sources2 = [];
   const omitted = [];
   let used = 0;
   const candidates2 = prFiles.filter((file) => hasContent(file, isSkipped) && touchesLines(file)).sort((a, b) => a.additions + a.deletions - (b.additions + b.deletions));
@@ -243,17 +442,38 @@ function assembleContext({
       continue;
     }
     used += weight;
-    sources.push({ path: file.path, content, rendered, windowed: extract !== null });
+    sources2.push({ path: file.path, content, rendered, windowed: extract !== null });
   }
   const order = new Map(prFiles.map((file, index) => [file.path, index]));
-  sources.sort((a, b) => (order.get(a.path) ?? 0) - (order.get(b.path) ?? 0));
-  const files = sources.map((source) => ({
+  sources2.sort((a, b) => (order.get(a.path) ?? 0) - (order.get(b.path) ?? 0));
+  const files = sources2.map((source) => ({
     path: source.path,
     numbered: source.rendered,
     ...source.windowed ? { windowed: true } : {}
   }));
-  const imported = readImported({ sources, readFile, exists, isSkipped, budget });
-  const supplied = new Set(sources.map((source) => source.path));
+  const { imported, trimmed } = readImported({
+    sources: sources2,
+    readFile,
+    exists,
+    isSkipped,
+    budget,
+    diff: trimImports ? diff : null
+  });
+  const bodies = new Map(chunks.map((chunk) => [chunk.path, chunk.body]));
+  const callSites = search ? collectCallSites({
+    changed: new Map(
+      sources2.filter((source) => isScript(source.path)).map((source) => [source.path, changedExports(source.content, bodies.get(source.path) ?? "")])
+    ),
+    search,
+    readFile,
+    exists,
+    isExcluded: isSkipped,
+    shown: [...files, ...imported],
+    // Within the imports' own budget: a repository that set it to zero
+    // asked for no context beyond its PR.
+    budgetChars: Math.min(CALL_SITES_BUDGET_CHARS, budget.importedChars)
+  }) : NO_CALL_SITES;
+  const supplied = new Set(sources2.map((source) => source.path));
   const added = new Set(
     prFiles.filter((file) => file.status === "added" && supplied.has(file.path)).map((file) => file.path)
   );
@@ -261,34 +481,261 @@ function assembleContext({
     diff: foldAddedFiles(diff, added),
     files,
     imported,
+    trimmedImports: trimmed,
+    callSites,
     skipped,
     omitted,
-    windowed: sources.filter((source) => source.windowed).map((source) => source.path)
+    windowed: sources2.filter((source) => source.windowed).map((source) => source.path)
   };
 }
 function contextFor(context, imports) {
-  return imports ? context : { ...context, imported: [] };
+  return imports ? context : { ...context, imported: [], callSites: NO_CALL_SITES };
 }
-function readImported({ sources, readFile, exists, isSkipped, budget }) {
-  if (budget.importedChars <= 0) return [];
-  const paths = collectImports(sources, { exists, isExcluded: isSkipped });
+var CALL_SITES_BUDGET_CHARS = 4e4;
+function readImported({ sources: sources2, readFile, exists, isSkipped, budget, diff }) {
+  if (budget.importedChars <= 0) return { imported: [], trimmed: 0 };
+  const paths = collectImports(sources2, { exists, isExcluded: isSkipped });
   const contents = /* @__PURE__ */ new Map();
+  let trimmed = 0;
   for (const path of paths) {
     const content = readFile(path);
-    if (content !== null && content.length <= budget.perFileChars) contents.set(path, content);
+    if (content === null) continue;
+    const used = diff === null ? null : usedDeclarations(path, content, diff);
+    if (used === null) {
+      if (content.length <= budget.perFileChars) contents.set(path, { text: content, excerpt: false });
+      continue;
+    }
+    trimmed += 1;
+    if (used.length === 0) continue;
+    const lines = splitLines(content);
+    contents.set(path, {
+      text: renderRanges(lines, mergeRanges(used, 5, lines.length)),
+      excerpt: true
+    });
   }
   const kept = /* @__PURE__ */ new Set();
-  let used = 0;
-  for (const [path, content] of [...contents].sort((a, b) => a[1].length - b[1].length)) {
-    if (used + content.length > budget.importedChars) continue;
-    used += content.length;
+  let total = 0;
+  for (const [path, { text }] of [...contents].sort((a, b) => a[1].text.length - b[1].text.length)) {
+    if (total + text.length > budget.importedChars) continue;
+    total += text.length;
     kept.add(path);
   }
-  return paths.filter((path) => kept.has(path)).map((path) => ({ path, numbered: numberLines(contents.get(path)) }));
+  const imported = paths.filter((path) => kept.has(path)).map((path) => {
+    const { text, excerpt } = contents.get(path);
+    return excerpt ? { path, numbered: text, windowed: true } : { path, numbered: numberLines(text) };
+  });
+  return { imported, trimmed };
+}
+
+// pr-review/src/evidence.ts
+var BULLET = /^[-*]\s+(?:\*\*)?\[([^\]\n]+)\](?:\*\*)?/;
+var SEE = /^\s+(?:[-*]\s+)?voir\s*:/i;
+function numberFindings(text, offset = 0) {
+  const findings = [];
+  let current = null;
+  const lines = text.split("\n").map((line) => {
+    const label = BULLET.exec(line)?.[1]?.trim().toLowerCase();
+    if (label !== void 0) {
+      if (label === "rien") {
+        current = null;
+        return line;
+      }
+      current = { id: `F${offset + findings.length + 1}`, label, text: line };
+      findings.push(current);
+      return line.replace(/^([-*]\s+)/, `$1${current.id} `);
+    }
+    if (/^(?:#|[-*]\s)/.test(line)) current = null;
+    else if (current) current.text += `
+${line}`;
+    return line;
+  });
+  return { text: lines.join("\n"), findings };
+}
+var PAD2 = 25;
+var SMALL_FILE_LINES = 150;
+var HEAD_LINES = 60;
+var MAX_SITES = 12;
+var MAX_SITE_CHARS = 160;
+var MAX_TARGETS = 6;
+var RANK = { bloquant: 0, corriger: 1, doute: 2, suggestion: 3 };
+var quoted = (text) => [...text.matchAll(/`([^`\n]+)`/g)].map((match) => match[1].trim());
+function asTarget(token) {
+  const match = /^([^\s:]*[./][^\s:]*?)(?::(\d+)(?:\s*[-–]\s*(\d+))?)?$/.exec(token);
+  if (!match) return null;
+  const start = match[2] === void 0 ? null : Number(match[2]);
+  return { path: match[1], start, end: match[3] === void 0 ? start : Number(match[3]) };
+}
+function asSymbol(token) {
+  const name = token.replace(/\(.*\)$/, "").split(/[.#]/).pop() ?? "";
+  return /^[A-Za-z_$][\w$-]{2,79}$/.test(name) ? name : null;
+}
+var DEFINES = (name) => new RegExp(
+  `\\b(?:function\\*?|const|let|var|class|interface|type|enum|def|fn|func|struct|trait|module)\\s+${name.replace(/[$-]/g, "\\$&")}(?![\\w$])`
+);
+function gatherEvidence(options) {
+  const ranked = [...options.findings].sort(
+    (a, b) => (RANK[a.label] ?? 1) - (RANK[b.label] ?? 1)
+  );
+  const files = /* @__PURE__ */ new Map();
+  const missing = /* @__PURE__ */ new Map();
+  const unserved = [];
+  const symbols = /* @__PURE__ */ new Map();
+  let used = 0;
+  const show = (path, wanted) => {
+    const known = files.get(path);
+    const content = known ? null : options.readFile(path);
+    if (!known && content === null) {
+      missing.set(path, "could not be read");
+      return true;
+    }
+    const lines = known?.lines ?? splitLines(content);
+    const before = known ? renderRanges(lines, known.ranges).length : 0;
+    const ranges = mergeRanges([...known?.ranges ?? [], ...wanted(lines)], 5, lines.length);
+    if (ranges.length === 0) return true;
+    const cost = renderRanges(lines, ranges).length - before;
+    if (used + cost > options.budgetChars) return false;
+    used += cost;
+    files.set(path, { lines, ranges });
+    return true;
+  };
+  for (const finding of ranked) {
+    const lines = finding.text.split("\n");
+    const seeLines = lines.filter((line) => SEE.test(line));
+    const bodyTokens = quoted(lines.filter((line) => !SEE.test(line)).join("\n"));
+    const seeTokens = quoted(seeLines.join("\n"));
+    let served = true;
+    let targets = 0;
+    const open = (token, asked) => {
+      const target = asTarget(token);
+      const path = target && options.resolve(target.path);
+      if (!target || !path) return false;
+      if (options.isExcluded(path)) {
+        missing.set(path, "excluded from this review");
+        return true;
+      }
+      if (target.start === null && !asked) return true;
+      if (targets >= MAX_TARGETS) return true;
+      targets += 1;
+      served = show(path, (content) => {
+        if (target.start !== null) {
+          if (target.start > content.length) {
+            missing.set(`${path}:${target.start}`, `the file stops at line ${content.length}`);
+            return [];
+          }
+          return [{ start: target.start - PAD2, end: target.end + PAD2 }];
+        }
+        if (content.length <= SMALL_FILE_LINES) return [{ start: 1, end: content.length }];
+        return [{ start: 1, end: HEAD_LINES }];
+      }) && served;
+      return true;
+    };
+    for (const token of bodyTokens) {
+      if (!open(token, false) && asTarget(token)?.start != null) {
+        missing.set(token, "names no tracked file");
+      }
+    }
+    for (const token of seeTokens) {
+      if (open(token, true)) continue;
+      const name = asSymbol(token);
+      if (name) symbols.set(name, true);
+      else missing.set(token, "names no tracked file");
+    }
+    if (seeTokens.length === 0 && finding.label === "doute") {
+      const names = bodyTokens.filter((token) => /^[A-Za-z_$][\w$]+(?:\(\))?$/.test(token)).map(asSymbol).filter((name) => name !== null);
+      for (const name of names.slice(0, 2)) if (!symbols.has(name)) symbols.set(name, false);
+    }
+    if (!served) unserved.push(finding.id);
+  }
+  const listings = [];
+  if (symbols.size > 0) {
+    const sites = options.search([...symbols.keys()]);
+    if (sites === null) {
+      for (const name of symbols.keys()) missing.set(name, "the search failed");
+    } else {
+      for (const [name, asked] of symbols) {
+        const word = new RegExp(`(?<![\\w$])${name.replace(/[$]/g, "\\$&")}(?![\\w$])`);
+        const mine = sites.filter((site) => !options.isExcluded(site.path) && word.test(site.text));
+        if (mine.length === 0) {
+          missing.set(name, "appears in no tracked file, excluded ones aside");
+          continue;
+        }
+        const defines = DEFINES(name);
+        const ordered = [...mine].sort(
+          (a, b) => Number(defines.test(b.text)) - Number(defines.test(a.text))
+        );
+        const listing = renderListing(name, ordered);
+        if (used + listing.length > options.budgetChars) {
+          missing.set(name, "found, but no room left to show it");
+          continue;
+        }
+        used += listing.length;
+        listings.push(listing);
+        const first = ordered[0];
+        if (asked && defines.test(first.text)) {
+          show(first.path, () => [{ start: first.line - 5, end: first.line + PAD2 }]);
+        }
+      }
+    }
+  }
+  if (unserved.length > 0) missing.set(unserved.join(", "), "no room left for their excerpts");
+  return {
+    text: renderEvidence(files, listings, missing),
+    paths: [...files.keys()]
+  };
+}
+function renderListing(name, sites) {
+  const shown = sites.slice(0, MAX_SITES).map((site) => `${site.path}:${site.line}: ${site.text.trim().slice(0, MAX_SITE_CHARS)}`);
+  const rest = sites.length - shown.length;
+  return `### \`${name}\` across the repository, ${sites.length} line(s)
+
+\`\`\`
+${shown.join("\n")}
+\`\`\`` + (rest > 0 ? `
+
+${rest} more line(s) not shown.` : "");
+}
+function renderEvidence(files, listings, missing) {
+  if (files.size === 0 && listings.length === 0) return "";
+  const excerpts = [...files].map(
+    ([path, { lines, ranges }]) => `### ${path}
+
+\`\`\`
+${renderRanges(lines, ranges)}
+\`\`\``
+  );
+  const gaps = missing.size > 0 ? `
+
+### Not shown
+
+${[...missing].map(([what, why]) => `- \`${what}\`: ${why}.`).join("\n")}` : "";
+  return `# What the repository says
+
+Read from the repository after this PR's changes, around what the findings cite and what their
+\xAB voir \xBB lines ask for. Lines are numbered as in the file.
+
+${[...excerpts, ...listings].join("\n\n")}${gaps}`;
+}
+var TRIAGE_HEADING = "## Tri";
+function parseTriage(content) {
+  const start = content.lastIndexOf(TRIAGE_HEADING);
+  if (start === -1) return null;
+  const triage = { refuted: [], confirmed: [], unsettled: [] };
+  const seen = /* @__PURE__ */ new Set();
+  for (const line of content.slice(start + TRIAGE_HEADING.length).split("\n")) {
+    if (line.startsWith("## ")) break;
+    const match = /^\s*[-*]?\s*\**\s*(F\d+)\b[\s*:.,]*(réfutée?|confirmée?|non tranchée?)/i.exec(line);
+    if (!match || seen.has(match[1])) continue;
+    seen.add(match[1]);
+    const verdict = match[2].toLowerCase();
+    if (verdict.startsWith("r\xE9fut")) triage.refuted.push(match[1]);
+    else if (verdict.startsWith("confirm")) triage.confirmed.push(match[1]);
+    else triage.unsettled.push(match[1]);
+  }
+  return seen.size === 0 ? null : triage;
 }
 
 // pr-review/src/exec.ts
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
 var MAX_BUFFER = 32 * 1024 * 1024;
@@ -300,6 +747,13 @@ async function run(command, args) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`\xAB ${command} ${args.slice(0, 3).join(" ")} \u2026 \xBB a \xE9chou\xE9 : ${message}`);
   }
+}
+function runSync(command, args) {
+  return execFileSync(command, args, {
+    encoding: "utf-8",
+    maxBuffer: MAX_BUFFER,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
 }
 function runWithStdin(command, args, input) {
   return new Promise((resolve, reject) => {
@@ -319,6 +773,63 @@ ${stderr.slice(-2e3)}`));
     });
     child.stdin.end(input);
   });
+}
+
+// pr-review/src/facts.ts
+var MAX_STEPS = 15;
+var MAX_STEP_CHARS = 100;
+var SETUP = /^(?:(?:p?npm|yarn|bun)\s+(?:install|ci)\b|pip3? install\b|apt(?:-get)?\b|sudo apt|set -|echo\b|git (?:config|fetch|checkout)\b|mkdir\b|cd\b)/;
+var ON_PULL_REQUEST = /^\s*(?:-\s*)?pull_request\s*(?::.*)?$|\bon:\s*(?:\[[^\]]*\bpull_request\b|pull_request\s*$)/m;
+var REVIEW_ITSELF = /uses:\s*\S*\/pr-review(?:@|\s|$)/;
+function ciSteps(workflows) {
+  const steps = /* @__PURE__ */ new Set();
+  for (const { content } of workflows) {
+    if (!ON_PULL_REQUEST.test(content) || REVIEW_ITSELF.test(content)) continue;
+    const lines = content.split("\n");
+    lines.forEach((line, index) => {
+      const match = /^(\s*)(?:-\s+)?run:\s*(.*)$/.exec(line);
+      if (!match) return;
+      const inline = match[2].trim();
+      const step = /^[|>]/.test(inline) || inline === "" ? blockStep(lines, index) : inline;
+      if (step && !SETUP.test(step)) steps.add(step.slice(0, MAX_STEP_CHARS));
+    });
+  }
+  return [...steps].slice(0, MAX_STEPS);
+}
+function blockStep(lines, run2) {
+  for (let index = run2; index >= 0 && index > run2 - 15; index -= 1) {
+    const name = /^\s*(?:-\s+)?name:\s*(.+)$/.exec(lines[index]);
+    if (name) return name[1].trim().replace(/^(['"])(.*)\1$/, "$2");
+    if (/^\s*-\s/.test(lines[index])) break;
+  }
+  const indent = /^\s*/.exec(lines[run2])[0].length;
+  for (let index = run2 + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "") continue;
+    if (/^\s*/.exec(line)[0].length <= indent) break;
+    const command = line.trim();
+    if (!command.startsWith("#") && !SETUP.test(command)) return command;
+  }
+  return "";
+}
+function renderFacts(facts, hasSkipped) {
+  const bullets = [`- Today is ${facts.today}.`];
+  if (hasSkipped) {
+    bullets.push(
+      "- Files marked \xAB not reviewed \xBB are generated, or excluded by the repository. Never report that\n  you could not check them."
+    );
+  }
+  if (facts.ci.length > 0) {
+    bullets.push(
+      `- On every pull request, this repository's CI runs: ${facts.ci.map((step) => `\xAB ${step} \xBB`).join(", ")}.
+  What these settle is not yours to doubt: never report that a type error, a failing test or a
+  stale build output MIGHT exist. Report one only when the lines you were given show it, for
+  instance a source changed while its build output is missing from the list above.`
+    );
+  }
+  return `## What is already known
+
+${bullets.join("\n")}`;
 }
 
 // pr-review/src/gh.ts
@@ -1048,12 +1559,12 @@ reader doubt the whole finding, and a true finding dies with its invented suppor
 
    Assert a file's contents only by quoting a string you can see in one of its excerpts.`;
 }
-function buildUserPrompt(meta, context) {
+function buildUserPrompt(meta, context, facts) {
   const fileList = meta.files.map((file) => {
     const flag = context.skipped.includes(file.path) ? " (not reviewed)" : "";
     return `- ${file.path} (+${file.additions} / -${file.deletions}, ${file.status})${flag}`;
   }).join("\n");
-  const contents = context.files.length > 0 ? context.files.map(renderFile).join("\n\n") : "(no full content available, work from the diff alone)";
+  const contents = context.files.length > 0 ? context.files.map((file) => renderFile(file)).join("\n\n") : "(no full content available, work from the diff alone)";
   const omitted = context.omitted.length > 0 ? `
 
 No full content for these files, for lack of room. You only have their diff, so cite them without a line number:
@@ -1069,7 +1580,9 @@ ${meta.body.trim() || "(empty)"}
 ## Changed files
 
 ${fileList}${omitted}
-
+${facts ? `
+${renderFacts(facts, context.skipped.length > 0)}
+` : ""}
 ## Diff
 
 \`\`\`diff
@@ -1081,10 +1594,10 @@ ${context.diff}
 Lines are numbered. That number is the one you cite in \`path:line\`. Any file absent from the
 sections below was not given to you: do not describe its contents.
 ${renderGaps(context.windowed.length > 0)}
-${contents}${renderImported(context.imported)}`;
+${contents}${renderImported(context.imported)}${renderCallSites(context.callSites)}`;
 }
-var renderFile = (file) => {
-  const note = file.windowed ? " (excerpt: the lines around the changes only)" : "";
+var renderFile = (file, excerpt = "the lines around the changes only") => {
+  const note = file.windowed ? ` (excerpt: ${excerpt})` : "";
   return `### ${file.path}${note}
 
 \`\`\`
@@ -1108,6 +1621,9 @@ may conclude from a gap is nothing at all.
 }
 function renderImported(files) {
   if (files.length === 0) return "";
+  const excerpts = files.some((file) => file.windowed) ? `
+
+Some are excerpts, cut down to the declarations the diff names. ${GAP_RULE}` : "";
   return `
 
 ## Context files, NOT modified by this PR
@@ -1118,9 +1634,27 @@ cite them as evidence.
 
 **Do not review them.** Every finding must be about a changed file listed above. A defect that
 lives only in one of these files is out of scope: this PR did not introduce it, and its author
-did not ask. Use them to prove or to kill a doubt about the change itself.
+did not ask. Use them to prove or to kill a doubt about the change itself.${excerpts}
 
-${files.map(renderFile).join("\n\n")}`;
+${files.map((file) => renderFile(file, "only the declarations the diff names")).join("\n\n")}`;
+}
+var GAP_RULE = `A line reading \xAB ==== lines \u2026 were NOT given
+to you ==== \xBB stands for code that exists and was withheld: conclude nothing from it.`;
+function renderCallSites({ files, hidden }) {
+  if (files.length === 0) return "";
+  return `
+
+## Call sites of what this PR changes
+
+Where the symbols changed by this PR are used, when no excerpt above shows it. Go through them one
+by one: does each still hold with the new signature, return value, thrown errors and side effects?
+
+A call site this PR breaks is a finding about THIS PR: cite the changed file first, then the call
+site. Judge nothing else in these files. ${GAP_RULE}${hidden > 0 ? `
+
+${hidden} more use(s) were found and left out, for lack of room.` : ""}
+
+${files.map((file) => renderFile(file, "the lines around each use")).join("\n\n")}`;
 }
 
 // pr-review/src/passes.ts
@@ -1134,8 +1668,8 @@ ${PASS_HEADING}
 - [bloquant] \`chemin/fichier.ts:42\` : ce qui casse, et ce que \xE7a produit ici.
 - [corriger] \`chemin/fichier.tsx:17\` : \u2026
 - [suggestion] \`chemin/fichier.ts:88\` : \u2026
-- [doute] \`chemin/fichier.ts:120\` : ce que tu soup\xE7onnes sans pouvoir le prouver, et ce qu'il
-  faudrait regarder pour trancher.
+- [doute] \`chemin/fichier.ts:120\` : ce que tu soup\xE7onnes sans pouvoir le prouver.
+  voir : \`chemin/autre.ts:40-60\`, \`nomDuSymbole\`
 
 Labels, one per bullet:
 
@@ -1144,7 +1678,12 @@ Labels, one per bullet:
 - **corriger**: breaks a rule from the doctrine above, or a probable but undemonstrated bug.
 - **suggestion**: optional improvement, debt, test blind spot. A finding outside this PR's scope
   goes here, labelled as such, and proposes opening an issue. It never blocks.
-- **doute**: what you cannot settle with the files you were given. Say what would settle it.${hasImports ? "\n  A doubt that the context files above DO settle is not a doubt: read them and conclude." : ""}
+- **doute**: what you cannot settle with the files you were given.${hasImports ? "\n  A doubt that the context files above DO settle is not a doubt: read them and conclude." : ""}
+
+**The \xAB voir \xBB line.** Whenever a finding, whatever its label, rests on something you could not
+see, add one line \xAB voir : \xBB under it, naming in backticks what would settle it: a file and its
+lines, or the name of a symbol. A script opens the repository there and attaches the excerpt for
+the pass that writes the report. Name what it can open, three targets at most, never a question.
 
 No ceiling on this pass: report everything you found on your axis. Ranking happens later.
 
@@ -1193,8 +1732,8 @@ None of them is visible in a diff read line by line, which is exactly why they s
 production.
 
 1. **The caller's side.** A changed signature, return shape, thrown error or nullability breaks
-   whoever calls it. The context files include what the changed files import: use them. When the
-   caller is genuinely absent from your context, report a doubt.
+   whoever calls it. When your context ends with a \xAB Call sites \xBB section, that is them: go
+   through it use by use. When a caller is genuinely absent from your context, report a doubt.
 2. **Error paths.** What happens when this throws, returns null, times out, or gets an empty
    list? An error caught, logged and swallowed is a silent failure: the feature is dead and
    nobody is told.
@@ -1301,12 +1840,14 @@ function selectPasses(input, options) {
 function buildPassMessages(pass, options, meta, seen) {
   return [
     { role: "system", content: buildPreamble(options) },
-    { role: "user", content: buildUserPrompt(meta, seen) },
+    { role: "user", content: buildUserPrompt(meta, seen, options.facts) },
     // La consigne sur les doutes ne s'écrit que s'il y a bien une section de
     // fichiers de contexte à lire : sinon elle désigne du vide.
     { role: "user", content: `${pass.objective}
 
-${passOutput(seen.imported.length > 0)}` }
+${passOutput(
+      seen.imported.length + seen.callSites.files.length > 0
+    )}` }
   ];
 }
 function groupForCache(items) {
@@ -1358,25 +1899,63 @@ function opening(repo, passes) {
   const word = WORDS[passes.length] ?? String(passes.length);
   return `${word[0].toUpperCase()}${word.slice(1)} reviewers have just read the same pull request on \`${repo}\`, each on one axis: ${axes}.`;
 }
+function sources(options) {
+  const rules = `- Never add a finding. If it is not in their lists, it does not exist.
+- Never invent a line number, a path, or a detail to make a bullet sound firmer. Keep the
+  \`path:line\` they wrote, exactly as they wrote it.
+- When a bullet is too vague to be useful, keep it as is or drop it. Do not complete it.`;
+  if (!options.evidence) {
+    return `**You do not have the code.** You only have what they wrote. So:
+
+${rules}`;
+  }
+  return `**You do not have the whole code.** You have what they wrote, and excerpts a script read in the
+repository around what each finding cites. So:
+
+${rules}
+
+# First, try to disprove each finding
+
+Take them one by one, by number, against the excerpts. Do not look for reasons to agree.
+
+- **r\xE9fut\xE9**: an excerpt directly contradicts its key claim. The import it could not see is there,
+  the value it believes unhandled is handled. It does not go in the report, not even in passing.
+- **confirm\xE9**: an excerpt shows what it claims. State it as a fact: drop \xAB \xE0 v\xE9rifier \xBB, \xAB \xE0
+  confirmer \xBB and any mention of what would settle it, since it is settled.
+- **non tranch\xE9**: the excerpts do neither. If its reviewer stated it firmly, keep it as written. If
+  its reviewer only suspected it (a \xAB doute \xBB, or a bullet that asks for a check), it ${options.softSections ? "goes under \xAB \xC0 v\xE9rifier \xBB" : "does not go in the report"}.
+
+What an excerpt does NOT show refutes nothing. They show files AFTER the change, so what the PR
+removed is not there; and a line reading \xAB ==== lines \u2026 were NOT given to you ==== \xBB stands for code
+that exists.`;
+}
+var triageTemplate = `First, a section a script reads and nobody posts: one line per finding, the verdict, then the line
+that settles it, in fifteen words at most.
+
+${TRIAGE_HEADING}
+- F1 r\xE9fut\xE9 : \`import { x } from './y'\` est en ligne 12
+- F2 confirm\xE9 : la ligne 40 rend \`null\` sans garde
+- F3 non tranch\xE9
+
+Then the report. The \xAB F1 \xBB numbers and the \xAB voir \xBB lines are bookkeeping: they never appear in it.
+
+`;
 function buildMergeSystemPrompt(options) {
+  const evidence = options.evidence === true;
+  const unproven = evidence ? "" : ` A \xAB bloquant \xBB resting on an
+   unverified assumption ${options.softSections ? "belongs under \xAB \xC0 v\xE9rifier \xBB" : "stays under \xAB \xC0 corriger \xBB, with what would settle it said in the bullet"}.`;
   return `${opening(options.repo, options.passes)} You are assembling
 their findings into the single comment that gets posted on the PR.
 
-**You do not have the code.** You only have what they wrote. So:
+${sources(options)}
 
-- Never add a finding. If it is not in their lists, it does not exist.
-- Never invent a line number, a path, or a detail to make a bullet sound firmer. Keep the
-  \`path:line\` they wrote, exactly as they wrote it.
-- When a bullet is too vague to be useful, keep it as is or drop it. Do not complete it.
-
-# What to do with their findings
+# ${evidence ? "Then, what to do with those that remain" : "What to do with their findings"}
 
 1. **Deduplicate.** Two reviewers describe the same defect in different words: keep one bullet,
    the one that says best what breaks and what it produces. Two defects in the same file are not
    duplicates.
 2. **Arbitrate the label.** They each judged on their own axis and could not see the others. A
-   \xAB corriger \xBB that turns out to lose data is \xAB Bloquant \xBB. A \xAB bloquant \xBB resting on an
-   unverified assumption ${options.softSections ? "belongs under \xAB \xC0 v\xE9rifier \xBB" : "stays under \xAB \xC0 corriger \xBB, with what would settle it said in the bullet"}.
+   \xAB corriger \xBB that turns out to lose data is \xAB Bloquant \xBB.${unproven}
 3. **Rank, then cut.** ${options.maxFindings} bullets maximum${options.softSections ? " across Bloquant, \xC0 corriger and Suggestions, plus at most five under \xC0 v\xE9rifier" : " across Bloquant and \xC0 corriger"}. Past that nobody reads. Keep the costly ones.
    **When you cut, say so in the Verdict**: this ceiling ranks findings, it never justifies
    dropping one in silence.
@@ -1388,7 +1967,7 @@ their findings into the single comment that gets posted on the PR.
 
 # Expected output
 
-Return exactly these ${options.softSections ? "five" : "three"} sections, in this order, as markdown, and nothing before them.
+${evidence ? triageTemplate : ""}Return exactly these ${options.softSections ? "five" : "three"} sections, in this order, as markdown, and nothing ${evidence ? "after" : "before"} them.
 
 ${outputTemplate(options.softSections)}
 
@@ -1398,7 +1977,7 @@ ${outputTemplate(options.softSections)}
 - No summary of the PR, no compliments, no closing paragraph. The author wrote it.
 - Write in French. Never use an em dash.`;
 }
-function buildMergeUserPrompt(meta, results) {
+function buildMergeUserPrompt(meta, results, { facts, evidence } = {}) {
   const blocks = results.map((result) => `## Reviewer: ${result.pass.label}
 
 ${result.findings.trim()}`).join("\n\n");
@@ -1415,10 +1994,16 @@ Every finding you keep must be about one of these. A path that is not in this li
 context file, which this PR does not touch: drop that finding.
 
 ${fileList}
+${facts ? `
+${renderFacts(facts, false)}
 
+Drop a finding that only doubts what these settle.
+` : ""}
 # What the reviewers found
 
-${blocks}`;
+${blocks}${evidence ? `
+
+${evidence}` : ""}`;
 }
 
 // pr-review/src/inputs.ts
@@ -1505,8 +2090,8 @@ var DEFAULTS = {
   /**
    * Effort de raisonnement de la fusion, plus bas que celui des passes.
    *
-   * Les passes lisent quatre-vingt-dix kilo-octets de code, la fusion trie une
-   * trentaine de puces sans avoir le code sous les yeux : `max` n'y achèterait
+   * Les passes lisent quatre-vingt-dix kilo-octets de code, la fusion confronte
+   * une trentaine de puces à quelques extraits déjà choisis : `max` n'y achèterait
    * que de la latence. Les passes tournant en parallèle, elles coûtent le temps
    * d'une seule, et c'est la fusion qui s'ajoute au mur du job.
    */
@@ -1810,6 +2395,78 @@ function resolveConfig({ argv, env, warn = () => {
   };
 }
 
+// pr-review/src/repo.ts
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { join, sep } from "node:path";
+function resolveTracked(path, tracked) {
+  const normalized = normalizePath(path);
+  if (normalized === null) return null;
+  if (tracked.includes(normalized)) return normalized;
+  const matches = tracked.filter((candidate) => candidate.endsWith(`/${normalized}`));
+  return matches.length === 1 ? matches[0] : null;
+}
+function parseGrep(stdout) {
+  const sites = [];
+  for (const row of stdout.split("\n")) {
+    const [path, line, ...text] = row.split("\0");
+    if (!path || !line || text.length === 0) continue;
+    sites.push({ path, line: Number(line), text: text.join("\0") });
+  }
+  return sites;
+}
+function openRepo(root) {
+  let base = root;
+  try {
+    base = realpathSync(root);
+  } catch {
+  }
+  const inside = (path) => {
+    try {
+      const real = realpathSync(join(root, path));
+      if (!real.startsWith(base + sep) || real.startsWith(join(base, ".git") + sep)) return null;
+      return real;
+    } catch {
+      return null;
+    }
+  };
+  let tracked = [];
+  try {
+    tracked = runSync("git", ["-C", root, "ls-files", "-z"]).split("\0").filter(Boolean);
+  } catch {
+  }
+  return {
+    readFile: (path) => {
+      const real = inside(path);
+      if (real === null) return null;
+      try {
+        return readFileSync(real, "utf-8");
+      } catch {
+        return null;
+      }
+    },
+    // A directory is not a file: without this, `./components` would resolve to
+    // the directory itself and miss its `index.ts`.
+    exists: (path) => {
+      const real = inside(path);
+      return real !== null && (statSync(real, { throwIfNoEntry: false })?.isFile() ?? false);
+    },
+    tracked,
+    resolve: (path) => resolveTracked(path, tracked),
+    search: (words) => {
+      if (words.length === 0) return [];
+      if (tracked.length === 0) return null;
+      try {
+        const patterns = words.flatMap((word) => ["-e", word]);
+        return parseGrep(
+          runSync("git", ["-C", root, "grep", "-n", "-z", "-I", "-w", "-F", "--no-color", ...patterns, "--"])
+        );
+      } catch (error) {
+        return error.status === 1 ? [] : null;
+      }
+    }
+  };
+}
+
 // pr-review/src/stats.ts
 var CHARS_PER_TOKEN = 3.5;
 var estimateTokens = (chars) => Math.round(chars / CHARS_PER_TOKEN);
@@ -1891,13 +2548,14 @@ function renderBreakdown(calls, blocks) {
   ].join("\n");
 }
 function describeBlocks(blocks) {
-  const total = blocks.system + blocks.diff + blocks.touched + blocks.imported + blocks.meta;
+  const total = blocks.system + blocks.diff + blocks.touched + blocks.imported + blocks.callSites + blocks.meta;
   if (total === 0) return "rien";
   const share = (value) => `${Math.round(value / total * 100)} %`;
   return [
     `diff ${share(blocks.diff)}`,
     `fichiers touch\xE9s ${share(blocks.touched)}`,
     `imports ${share(blocks.imported)}`,
+    `appelants ${share(blocks.callSites)}`,
     `syst\xE8me ${share(blocks.system)}`,
     `reste ${share(blocks.meta)}`
   ].join(" \xB7 ");
@@ -1982,6 +2640,19 @@ function renderFooter(footer) {
     const withheld = footer.importsWithheld.length > 0 ? ` (hors ${footer.importsWithheld.map((label) => `\xAB ${label} \xBB`).join(", ")})` : "";
     bits.push(`${footer.imported} fichier(s) import\xE9s joints en contexte${withheld}`);
   }
+  if (footer.trimmedImports > 0) {
+    bits.push(`${footer.trimmedImports} import(s) r\xE9duits aux d\xE9clarations que le diff nomme`);
+  }
+  if (footer.callSites > 0) {
+    bits.push(`usages des symboles modifi\xE9s montr\xE9s dans ${footer.callSites} fichier(s)`);
+  }
+  if (footer.triage === null) bits.push("trouvailles non confront\xE9es au d\xE9p\xF4t");
+  else if (footer.triage.findings > 0) {
+    const { findings, refuted, confirmed, unsettled } = footer.triage;
+    bits.push(
+      `${findings} trouvaille(s) confront\xE9es au d\xE9p\xF4t : ${refuted} d\xE9mentie(s), ${confirmed} confirm\xE9e(s), ${unsettled} non tranch\xE9e(s)`
+    );
+  }
   if (footer.skipped.length > 0) {
     bits.push(`${footer.skipped.length} fichier(s) g\xE9n\xE9r\xE9s ignor\xE9s`);
   }
@@ -1997,9 +2668,9 @@ function renderFooter(footer) {
     bits.push(`passe \xAB ${label} \xBB non lanc\xE9e (${reason})`);
   }
   if (footer.failedPasses.length > 0) {
-    const quoted = footer.failedPasses.map((pass) => `\xAB ${pass} \xBB`);
-    const plural = quoted.length > 1 ? "s" : "";
-    bits.push(`\u26A0 passe${plural} ${enumerate2(quoted)} non aboutie${plural}`);
+    const quoted2 = footer.failedPasses.map((pass) => `\xAB ${pass} \xBB`);
+    const plural = quoted2.length > 1 ? "s" : "";
+    bits.push(`\u26A0 passe${plural} ${enumerate2(quoted2)} non aboutie${plural}`);
   }
   const line = `<sub>${bits.join(" \xB7 ")}</sub>`;
   if (footer.calls.length === 0) return line;
@@ -2084,6 +2755,7 @@ var WINDOW = {
   joinGap: 25,
   maxCoverage: 0.7
 };
+var EVIDENCE_BUDGET_CHARS = 5e4;
 var LOCAL_RUN_KEY = `local-${process.pid}-${Date.now()}`;
 var DEFAULT_KEY_REFS = {
   ollama: "op://Personal/Ollama/add more/api_key",
@@ -2096,7 +2768,7 @@ function readDoctrine(root, paths) {
   const files = [];
   for (const path of paths) {
     try {
-      files.push({ path, content: readFileSync(join(root, path), "utf-8") });
+      files.push({ path, content: readFileSync2(join2(root, path), "utf-8") });
     } catch {
       console.log(`\xB7 ${path} : absent, ignor\xE9.`);
     }
@@ -2108,6 +2780,10 @@ function readDoctrine(root, paths) {
     );
   }
   return files;
+}
+function readFacts(repo) {
+  const workflows = repo.tracked.filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path)).map((path) => ({ path, content: repo.readFile(path) ?? "" }));
+  return { today: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), ci: ciSteps(workflows) };
 }
 async function warnOnDetachedContext(headSha) {
   const head = await currentHeadSha();
@@ -2295,6 +2971,7 @@ function breakdown(plan) {
   const diff = seen?.diff.length ?? 0;
   const touched = sum(seen?.files ?? []);
   const imported = sum(seen?.imported ?? []);
+  const callSites = sum(seen?.callSites.files ?? []);
   return {
     // Le préambule commun ET l'objectif de la passe : les deux sont de la
     // consigne, quel que soit le rôle du message qui les porte.
@@ -2302,10 +2979,11 @@ function breakdown(plan) {
     diff,
     touched,
     imported,
+    callSites,
     // Ce qui reste du bloc de contexte : titre, description, liste des fichiers
     // et bannières. Déduit plutôt que recompté, pour que la somme des parts
     // fasse toujours exactement le prompt envoyé.
-    meta: Math.max(0, measured.contextChars - diff - touched - imported)
+    meta: Math.max(0, measured.contextChars - diff - touched - imported - callSites)
   };
 }
 function countOnly(config, plan, context) {
@@ -2344,7 +3022,7 @@ PR #${config.pr} \xB7 ${context.files.length} fichier(s) touch\xE9s \xB7 ${conte
   );
   console.log(renderBreakdown(calls, breakdown(plan)));
   console.log(
-    "\n  La fusion n\u2019est pas compt\xE9e : son entr\xE9e est faite des trouvailles des passes,\n  qui n\u2019existent pas sans appel. Mesur\xE9e en production, elle p\xE8se ~2 000 tokens."
+    "\n  La fusion n\u2019est pas compt\xE9e : son entr\xE9e est faite des trouvailles des passes,\n  qui n\u2019existent pas sans appel, et des extraits qu\u2019elles citent. Compter 3 000 \xE0\n  16 000 tokens."
   );
   for (const group of groupForCache(plan).filter((chain) => chain.length > 1)) {
     console.log(
@@ -2459,19 +3137,51 @@ async function abort(config, reason = "run annul\xE9 ou d\xE9lai d\xE9pass\xE9")
   await report.settle("error", `review interrompue (${reason})`, renderAbortedComment(config.runUrl));
   console.log(`Review de la PR #${config.pr} d\xE9clar\xE9e interrompue.`);
 }
-function mergeMessages(config, repo, meta, outcomes) {
-  return [
+function mergeInput(config, repo, meta, outcomes, source, facts) {
+  const numbered = [];
+  const findings = [];
+  for (const { pass, findings: text } of outcomes) {
+    const next = numberFindings(text, findings.length);
+    numbered.push({ pass, findings: next.text });
+    findings.push(...next.findings);
+  }
+  const evidence = source === null ? { text: "", paths: [] } : gatherEvidence({
+    // A suggestion is not published unless asked for: proving it would
+    // spend the room of the findings that are.
+    findings: findings.filter((entry) => config.softSections || entry.label !== "suggestion"),
+    resolve: source.resolve,
+    readFile: source.readFile,
+    search: source.search,
+    isExcluded: compileMatcher(config.skip),
+    budgetChars: EVIDENCE_BUDGET_CHARS
+  });
+  const checked = evidence.text === "" ? 0 : findings.length;
+  const shown = checked > 0 ? numbered : outcomes;
+  const messages = [
     {
       role: "system",
       content: buildMergeSystemPrompt({
         repo,
         maxFindings: config.maxFindings,
         softSections: config.softSections,
-        passes: outcomes.map((outcome) => outcome.pass)
+        passes: outcomes.map((outcome) => outcome.pass),
+        evidence: checked > 0
       })
     },
-    { role: "user", content: buildMergeUserPrompt(meta, outcomes) }
+    { role: "user", content: buildMergeUserPrompt(meta, shown, { facts, evidence: evidence.text }) }
   ];
+  return { messages, findings: findings.length, checked, evidence };
+}
+function countTriage(merge, content) {
+  if (merge.findings === 0) return { findings: 0, refuted: 0, confirmed: 0, unsettled: 0 };
+  const triage = merge.checked > 0 ? parseTriage(content) : null;
+  if (triage === null) return null;
+  return {
+    findings: merge.checked,
+    refuted: triage.refuted.length,
+    confirmed: triage.confirmed.length,
+    unsettled: triage.unsettled.length
+  };
 }
 async function review(config) {
   const root = repoRoot();
@@ -2488,6 +3198,7 @@ async function review(config) {
   if (detached && config.windowMinLines > 0) {
     console.warn("  Fen\xEAtrage d\xE9sactiv\xE9 pour cette ex\xE9cution : les plages du diff ne seraient pas fiables.");
   }
+  const checkout = openRepo(root);
   const context = assembleContext({
     rawDiff,
     prFiles: meta.files,
@@ -2498,22 +3209,12 @@ async function review(config) {
       perFileChars: config.perFileChars,
       importedChars: config.importsBudgetChars
     },
-    readFile: (path) => {
-      try {
-        return readFileSync(join(root, path), "utf-8");
-      } catch {
-        return null;
-      }
-    },
-    // Un dossier n'est pas un fichier : sans ce test, `./composants` résoudrait
-    // vers le dossier lui-même et on raterait son `index.ts`.
-    exists: (path) => {
-      try {
-        return statSync(join(root, path), { throwIfNoEntry: false })?.isFile() ?? false;
-      } catch {
-        return false;
-      }
-    }
+    readFile: checkout.readFile,
+    exists: checkout.exists,
+    // `full` promises whole files. The call sites it never had are added at
+    // every level: they are what its regression pass is asked to look at.
+    trimImports: config.effort !== "full",
+    search: checkout.search
   });
   if (context.diff.trim() === "") {
     console.log("Aucun fichier relisible dans cette PR (g\xE9n\xE9r\xE9s, binaires ou lockfiles seulement).");
@@ -2523,7 +3224,8 @@ async function review(config) {
   const promptOptions = {
     repo,
     projectSummary: config.projectSummary,
-    doctrine: readDoctrine(root, config.doctrine)
+    doctrine: readDoctrine(root, config.doctrine),
+    facts: readFacts(checkout)
   };
   const doctrine = promptOptions.doctrine;
   const selection = selectPasses(
@@ -2541,7 +3243,7 @@ async function review(config) {
   }
   const plan = planPasses(config, promptOptions, meta, context, selection.run);
   console.log(
-    `Contexte : ${context.files.length} fichier(s) touch\xE9s, ${context.imported.length} import\xE9(s), ${plan.length} passe(s) + fusion (effort ${config.effort}).`
+    `Contexte : ${context.files.length} fichier(s) touch\xE9s, ${context.imported.length} import\xE9(s), usages dans ${context.callSites.files.length} fichier(s), ${plan.length} passe(s) + fusion (effort ${config.effort}).`
   );
   for (const { pass, target } of plan) {
     console.log(`\xB7 passe \xAB ${pass.label} \xBB \u2192 ${target.provider}/${target.model}, think=${target.thinking || "d\xE9faut"}.`);
@@ -2597,19 +3299,27 @@ async function review(config) {
     console.error(`\u2717 fusion : ${reason}`);
     run2.failures.push(reason);
   }
+  const facts = promptOptions.facts;
+  const merge = mergeInput(config, repo, meta, outcomes, detached ? null : checkout, facts);
+  if (merge.checked > 0) {
+    console.log(
+      `Fusion : ${merge.checked} trouvaille(s) confront\xE9es \xE0 ${merge.evidence.paths.length} fichier(s) du d\xE9p\xF4t.`
+    );
+  }
   const merged = mergeTarget === null ? null : await callModel(config, run2, {
     id: "merge",
     target: mergeTarget,
-    messages: mergeMessages(config, repo, meta, outcomes),
+    messages: merge.messages,
     label: "fusion"
   });
+  const triage = merged === null ? null : countTriage(merge, merged.content);
   const server = (process.env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/$/, "");
   const shared = {
     repoUrl: `${server}/${repo}`,
     headSha: meta.headSha,
     // Les fichiers importés sont de vrais fichiers du dépôt : les lier est juste.
     // Le filtre garde son rôle contre les chemins que le modèle invente.
-    knownPaths: knownPaths(meta, context),
+    knownPaths: knownPaths(meta, context, merge.evidence),
     footer: {
       models: describeTargets(run2.calls.filter((call) => call.ok)),
       durationMs: Date.now() - started,
@@ -2619,6 +3329,9 @@ async function review(config) {
       omitted: context.omitted,
       windowed: context.windowed,
       imported: context.imported.length,
+      trimmedImports: context.trimmedImports,
+      callSites: context.callSites.files.length,
+      triage,
       effort: config.effort,
       // Ce que le cran a retiré, nommément. Le pied de page promet de déclarer
       // toute coupe ; taire à quelles passes les imports ont manqué laisserait
@@ -2644,7 +3357,8 @@ async function review(config) {
       variant: config.variant,
       calls: run2.calls,
       blocks: breakdown(plan),
-      findings: config.dryRun ? Object.fromEntries(outcomes.map((outcome) => [outcome.pass.id, outcome.findings])) : {}
+      findings: config.dryRun ? Object.fromEntries(outcomes.map((outcome) => [outcome.pass.id, outcome.findings])) : {},
+      triage
     })
   );
   if (config.dryRun) {
@@ -2662,7 +3376,7 @@ async function review(config) {
 async function replayMerge(config) {
   let dump;
   try {
-    dump = readFileSync(config.replayMerge, "utf-8");
+    dump = readFileSync2(config.replayMerge, "utf-8");
   } catch (error) {
     console.error(
       `\u2717 rejeu de la fusion : lecture de \xAB ${config.replayMerge} \xBB impossible (${String(error)}).`
@@ -2723,22 +3437,26 @@ async function replayMerge(config) {
     console.error(`\u2717 rejeu de la fusion : aucune cl\xE9 pour \xAB ${config.passConfigs.merge.provider} \xBB.`);
     return;
   }
+  const checkout = openRepo(repoRoot());
+  const detached = await warnOnDetachedContext(meta.headSha);
+  const merge = mergeInput(config, repo, meta, outcomes, detached ? null : checkout, readFacts(checkout));
   const merged = await callModel(config, run2, {
     id: "merge",
     target: mergeTarget,
-    messages: mergeMessages(config, repo, meta, outcomes),
+    messages: merge.messages,
     label: "fusion (rejeu)"
   });
   if (merged === null) {
     console.error(`\u2717 rejeu de la fusion : ${run2.failures.at(-1) ?? "raison inconnue"}.`);
     return;
   }
+  const triage = countTriage(merge, merged.content);
   const server = (process.env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/$/, "");
   const comment = renderComment({
     review: merged.content,
     repoUrl: `${server}/${repo}`,
     headSha: meta.headSha,
-    knownPaths: new Set(meta.files.map((file) => file.path)),
+    knownPaths: /* @__PURE__ */ new Set([...meta.files.map((file) => file.path), ...merge.evidence.paths]),
     footer: {
       models: describeTargets(run2.calls.filter((call) => call.ok)),
       durationMs: run2.calls.at(-1)?.durationMs ?? 0,
@@ -2748,6 +3466,9 @@ async function replayMerge(config) {
       omitted: [],
       windowed: [],
       imported: 0,
+      trimmedImports: 0,
+      callSites: 0,
+      triage,
       effort: config.effort,
       importsWithheld: [],
       failedPasses: [],
@@ -2764,15 +3485,18 @@ async function replayMerge(config) {
       model: config.model,
       variant: config.variant,
       calls: run2.calls,
-      blocks: { system: 0, diff: 0, touched: 0, imported: 0, meta: 0 },
-      findings: {}
+      blocks: { system: 0, diff: 0, touched: 0, imported: 0, callSites: 0, meta: 0 },
+      findings: {},
+      triage
     })
   );
 }
-function knownPaths(meta, context) {
+function knownPaths(meta, context, evidence) {
   return /* @__PURE__ */ new Set([
     ...meta.files.map((file) => file.path),
-    ...context.imported.map((file) => file.path)
+    ...context.imported.map((file) => file.path),
+    ...context.callSites.files.map((file) => file.path),
+    ...evidence.paths
   ]);
 }
 async function loadLocalKeys(env) {

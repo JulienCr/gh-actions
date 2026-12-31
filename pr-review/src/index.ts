@@ -3,7 +3,8 @@
  *
  * Quatre appels au modèle et non un : trois passes indépendantes (régression
  * fonctionnelle, doctrine du dépôt, données et accès) qui voient le même
- * contexte, puis une fusion qui trie et rédige. Voir `passes.ts` pour le
+ * contexte, puis une fusion qui les confronte au dépôt, trie et rédige. Voir
+ * `evidence.ts` pour ce que la fusion reçoit, et `passes.ts` pour le
  * pourquoi du découpage.
  *
  * Tourne à l'identique en CI (action `JulienCr/gh-actions/pr-review`) et en
@@ -18,11 +19,13 @@
  * PR jugée irréprochable.
  */
 
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { assembleContext, contextFor, type AssembledContext, type WindowOptions } from './context';
+import { gatherEvidence, numberFindings, parseTriage, type Evidence } from './evidence';
 import { run } from './exec';
+import { ciSteps, type ReviewFacts } from './facts';
 import {
   currentHeadSha,
   fetchPrDiff,
@@ -56,6 +59,7 @@ import {
   type ChatResult,
 } from './llm';
 import { type DoctrineFile, type PromptOptions } from './prompt';
+import { openRepo, type Repo } from './repo';
 import {
   buildMergeSystemPrompt,
   buildMergeUserPrompt,
@@ -88,6 +92,7 @@ import {
   totals,
   type CallStat,
   type InputBreakdown,
+  type TriageCounts,
 } from './stats';
 
 /**
@@ -103,6 +108,14 @@ const WINDOW: Omit<WindowOptions, 'minLines'> = {
   joinGap: 25,
   maxCoverage: 0.7,
 };
+
+/**
+ * Room for the excerpts attached to the findings, ~14 000 tokens.
+ *
+ * Eight measured reports ask for 600 to 5 400 on what they PUBLISHED, and a
+ * merge receives about twice as many bullets as it publishes.
+ */
+const EVIDENCE_BUDGET_CHARS = 50_000;
 
 /**
  * Fallback run key outside CI, where `config.runKey` is empty (`inputs.ts`
@@ -154,6 +167,14 @@ function readDoctrine(root: string, paths: string[]): DoctrineFile[] {
     );
   }
   return files;
+}
+
+/** What the runner knows without asking anyone: the date, and what the CI runs. */
+function readFacts(repo: Repo): ReviewFacts {
+  const workflows = repo.tracked
+    .filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path))
+    .map((path) => ({ path, content: repo.readFile(path) ?? '' }));
+  return { today: new Date().toISOString().slice(0, 10), ci: ciSteps(workflows) };
 }
 
 /**
@@ -491,6 +512,7 @@ function breakdown(plan: PassPrompt[]): InputBreakdown {
   const diff = seen?.diff.length ?? 0;
   const touched = sum(seen?.files ?? []);
   const imported = sum(seen?.imported ?? []);
+  const callSites = sum(seen?.callSites.files ?? []);
   return {
     // Le préambule commun ET l'objectif de la passe : les deux sont de la
     // consigne, quel que soit le rôle du message qui les porte.
@@ -498,10 +520,11 @@ function breakdown(plan: PassPrompt[]): InputBreakdown {
     diff,
     touched,
     imported,
+    callSites,
     // Ce qui reste du bloc de contexte : titre, description, liste des fichiers
     // et bannières. Déduit plutôt que recompté, pour que la somme des parts
     // fasse toujours exactement le prompt envoyé.
-    meta: Math.max(0, measured.contextChars - diff - touched - imported),
+    meta: Math.max(0, measured.contextChars - diff - touched - imported - callSites),
   };
 }
 
@@ -553,7 +576,8 @@ function countOnly(config: Config, plan: PassPrompt[], context: AssembledContext
   // que la deviner, d'autant qu'elle ne pèse presque rien.
   console.log(
     '\n  La fusion n\u2019est pas comptée : son entrée est faite des trouvailles des passes,\n' +
-      '  qui n\u2019existent pas sans appel. Mesurée en production, elle pèse ~2 000 tokens.',
+      '  qui n\u2019existent pas sans appel, et des extraits qu\u2019elles citent. Compter 3 000 à\n' +
+      '  16 000 tokens.',
   );
   for (const group of groupForCache(plan).filter((chain) => chain.length > 1)) {
     console.log(
@@ -757,20 +781,59 @@ async function abort(config: Config, reason = 'run annulé ou délai dépassé')
   console.log(`Review de la PR #${config.pr} déclarée interrompue.`);
 }
 
+interface MergeInput {
+  messages: ChatMessage[];
+  /** Findings of the passes, « [rien] » bullets aside. */
+  findings: number;
+  /** Findings sent with excerpts. `0`: the merge sorted blind, as before. */
+  checked: number;
+  evidence: Evidence;
+}
+
 /**
  * The merge call's messages, from the passes that actually completed.
  *
  * Shared by `review()` and `replayMerge()` so a replay can never drift from
  * production prompts: both build the exact same messages from the same
- * outcomes.
+ * outcomes and the same checkout.
+ *
+ * `source` is `null` when the checkout is not the PR's head: excerpts from
+ * another commit would disprove findings that are right, which is worse than
+ * showing none.
  */
-function mergeMessages(
+function mergeInput(
   config: Config,
   repo: string,
   meta: PrMeta,
   outcomes: PassOutcome[],
-): ChatMessage[] {
-  return [
+  source: Repo | null,
+  facts: ReviewFacts,
+): MergeInput {
+  const numbered: PassOutcome[] = [];
+  const findings: ReturnType<typeof numberFindings>['findings'] = [];
+  for (const { pass, findings: text } of outcomes) {
+    const next = numberFindings(text, findings.length);
+    numbered.push({ pass, findings: next.text });
+    findings.push(...next.findings);
+  }
+
+  const evidence =
+    source === null
+      ? { text: '', paths: [] }
+      : gatherEvidence({
+          // A suggestion is not published unless asked for: proving it would
+          // spend the room of the findings that are.
+          findings: findings.filter((entry) => config.softSections || entry.label !== 'suggestion'),
+          resolve: source.resolve,
+          readFile: source.readFile,
+          search: source.search,
+          isExcluded: compileMatcher(config.skip),
+          budgetChars: EVIDENCE_BUDGET_CHARS,
+        });
+  const checked = evidence.text === '' ? 0 : findings.length;
+  const shown = checked > 0 ? numbered : outcomes;
+
+  const messages: ChatMessage[] = [
     {
       role: 'system',
       content: buildMergeSystemPrompt({
@@ -778,10 +841,30 @@ function mergeMessages(
         maxFindings: config.maxFindings,
         softSections: config.softSections,
         passes: outcomes.map((outcome) => outcome.pass),
+        evidence: checked > 0,
       }),
     },
-    { role: 'user', content: buildMergeUserPrompt(meta, outcomes) },
+    { role: 'user', content: buildMergeUserPrompt(meta, shown, { facts, evidence: evidence.text }) },
   ];
+  return { messages, findings: findings.length, checked, evidence };
+}
+
+/**
+ * How the findings fared, from the section the merge writes for this script.
+ *
+ * `null` when there were findings and nothing was checked, or when the merge
+ * skipped the section: the footer then says so, rather than claim they were.
+ */
+function countTriage(merge: MergeInput, content: string): TriageCounts | null {
+  if (merge.findings === 0) return { findings: 0, refuted: 0, confirmed: 0, unsettled: 0 };
+  const triage = merge.checked > 0 ? parseTriage(content) : null;
+  if (triage === null) return null;
+  return {
+    findings: merge.checked,
+    refuted: triage.refuted.length,
+    confirmed: triage.confirmed.length,
+    unsettled: triage.unsettled.length,
+  };
 }
 
 async function review(config: Config): Promise<void> {
@@ -809,6 +892,7 @@ async function review(config: Config): Promise<void> {
   if (detached && config.windowMinLines > 0) {
     console.warn('  Fenêtrage désactivé pour cette exécution : les plages du diff ne seraient pas fiables.');
   }
+  const checkout = openRepo(root);
   const context = assembleContext({
     rawDiff,
     prFiles: meta.files,
@@ -822,22 +906,12 @@ async function review(config: Config): Promise<void> {
       perFileChars: config.perFileChars,
       importedChars: config.importsBudgetChars,
     },
-    readFile: (path) => {
-      try {
-        return readFileSync(join(root, path), 'utf-8');
-      } catch {
-        return null;
-      }
-    },
-    // Un dossier n'est pas un fichier : sans ce test, `./composants` résoudrait
-    // vers le dossier lui-même et on raterait son `index.ts`.
-    exists: (path) => {
-      try {
-        return statSync(join(root, path), { throwIfNoEntry: false })?.isFile() ?? false;
-      } catch {
-        return false;
-      }
-    },
+    readFile: checkout.readFile,
+    exists: checkout.exists,
+    // `full` promises whole files. The call sites it never had are added at
+    // every level: they are what its regression pass is asked to look at.
+    trimImports: config.effort !== 'full',
+    search: checkout.search,
   });
 
   if (context.diff.trim() === '') {
@@ -853,6 +927,7 @@ async function review(config: Config): Promise<void> {
     repo,
     projectSummary: config.projectSummary,
     doctrine: readDoctrine(root, config.doctrine),
+    facts: readFacts(checkout),
   };
 
   const doctrine = promptOptions.doctrine;
@@ -876,7 +951,7 @@ async function review(config: Config): Promise<void> {
 
   console.log(
     `Contexte : ${context.files.length} fichier(s) touchés, ${context.imported.length} importé(s), ` +
-      `${plan.length} passe(s) + fusion (effort ${config.effort}).`,
+      `usages dans ${context.callSites.files.length} fichier(s), ${plan.length} passe(s) + fusion (effort ${config.effort}).`,
   );
   for (const { pass, target } of plan) {
     console.log(`· passe « ${pass.label} » → ${target.provider}/${target.model}, think=${target.thinking || 'défaut'}.`);
@@ -944,15 +1019,23 @@ async function review(config: Config): Promise<void> {
     run.failures.push(reason);
   }
 
+  const facts = promptOptions.facts!;
+  const merge = mergeInput(config, repo, meta, outcomes, detached ? null : checkout, facts);
+  if (merge.checked > 0) {
+    console.log(
+      `Fusion : ${merge.checked} trouvaille(s) confrontées à ${merge.evidence.paths.length} fichier(s) du dépôt.`,
+    );
+  }
   const merged =
     mergeTarget === null
       ? null
       : await callModel(config, run, {
           id: 'merge',
           target: mergeTarget,
-          messages: mergeMessages(config, repo, meta, outcomes),
+          messages: merge.messages,
           label: 'fusion',
         });
+  const triage = merged === null ? null : countTriage(merge, merged.content);
 
   const server = (process.env.GITHUB_SERVER_URL ?? 'https://github.com').replace(/\/$/, '');
   const shared = {
@@ -960,7 +1043,7 @@ async function review(config: Config): Promise<void> {
     headSha: meta.headSha,
     // Les fichiers importés sont de vrais fichiers du dépôt : les lier est juste.
     // Le filtre garde son rôle contre les chemins que le modèle invente.
-    knownPaths: knownPaths(meta, context),
+    knownPaths: knownPaths(meta, context, merge.evidence),
     footer: {
       models: describeTargets(run.calls.filter((call) => call.ok)),
       durationMs: Date.now() - started,
@@ -970,6 +1053,9 @@ async function review(config: Config): Promise<void> {
       omitted: context.omitted,
       windowed: context.windowed,
       imported: context.imported.length,
+      trimmedImports: context.trimmedImports,
+      callSites: context.callSites.files.length,
+      triage,
       effort: config.effort,
       // Ce que le cran a retiré, nommément. Le pied de page promet de déclarer
       // toute coupe ; taire à quelles passes les imports ont manqué laisserait
@@ -1014,6 +1100,7 @@ async function review(config: Config): Promise<void> {
       findings: config.dryRun
         ? Object.fromEntries(outcomes.map((outcome) => [outcome.pass.id, outcome.findings]))
         : {},
+      triage,
     }),
   );
 
@@ -1116,10 +1203,15 @@ async function replayMerge(config: Config): Promise<void> {
     return;
   }
 
+  // The excerpts come from the disk, so a replay needs the PR's head too:
+  // elsewhere it replays the merge without them, and the warning says why.
+  const checkout = openRepo(repoRoot());
+  const detached = await warnOnDetachedContext(meta.headSha);
+  const merge = mergeInput(config, repo, meta, outcomes, detached ? null : checkout, readFacts(checkout));
   const merged = await callModel(config, run, {
     id: 'merge',
     target: mergeTarget,
-    messages: mergeMessages(config, repo, meta, outcomes),
+    messages: merge.messages,
     label: 'fusion (rejeu)',
   });
   if (merged === null) {
@@ -1127,12 +1219,13 @@ async function replayMerge(config: Config): Promise<void> {
     return;
   }
 
+  const triage = countTriage(merge, merged.content);
   const server = (process.env.GITHUB_SERVER_URL ?? 'https://github.com').replace(/\/$/, '');
   const comment = renderComment({
     review: merged.content,
     repoUrl: `${server}/${repo}`,
     headSha: meta.headSha,
-    knownPaths: new Set(meta.files.map((file) => file.path)),
+    knownPaths: new Set([...meta.files.map((file) => file.path), ...merge.evidence.paths]),
     footer: {
       models: describeTargets(run.calls.filter((call) => call.ok)),
       durationMs: run.calls.at(-1)?.durationMs ?? 0,
@@ -1142,6 +1235,9 @@ async function replayMerge(config: Config): Promise<void> {
       omitted: [],
       windowed: [],
       imported: 0,
+      trimmedImports: 0,
+      callSites: 0,
+      triage,
       effort: config.effort,
       importsWithheld: [],
       failedPasses: [],
@@ -1159,16 +1255,19 @@ async function replayMerge(config: Config): Promise<void> {
       model: config.model,
       variant: config.variant,
       calls: run.calls,
-      blocks: { system: 0, diff: 0, touched: 0, imported: 0, meta: 0 },
+      blocks: { system: 0, diff: 0, touched: 0, imported: 0, callSites: 0, meta: 0 },
       findings: {},
+      triage,
     }),
   );
 }
 
-function knownPaths(meta: PrMeta, context: AssembledContext): Set<string> {
+function knownPaths(meta: PrMeta, context: AssembledContext, evidence: Evidence): Set<string> {
   return new Set([
     ...meta.files.map((file) => file.path),
     ...context.imported.map((file) => file.path),
+    ...context.callSites.files.map((file) => file.path),
+    ...evidence.paths,
   ]);
 }
 
