@@ -42,6 +42,15 @@ existante sans `--force`, et pose le secret `OLLAMA_API_KEY` depuis 1Password. `
 statut `aristarque/review` obligatoire sur la branche par défaut. `--dry-run` n'écrit rien.
 À la main : `gh secret set OLLAMA_API_KEY --repo <owner>/<repo>`.
 
+**Sur quel runner.** Les minutes GitHub ne se paient que sur un dépôt privé. Quand un runner
+portant le label `avolo` est enregistré sur le dépôt cible et que ce dépôt est privé, le script
+écrit `runs-on: [self-hosted, linux, x64, avolo]` ; sinon `ubuntu-latest`. Un dépôt public n'y va
+jamais : ses minutes sont gratuites, et la PR d'un inconnu y exécuterait son code sur le serveur.
+Un workflow déjà installé ne bouge pas tout seul : changer la ligne `runs-on`, ou relancer le
+script avec `--force`. Le runner doit fournir `git` et `gh`. Un runner ne prend qu'un job à la
+fois : une review de plusieurs minutes y fait attendre les tests du même dépôt, d'où l'intérêt
+d'une seconde instance quand les deux tournent sur chaque PR.
+
 Aucune dépendance à installer : l'action n'importe que des builtins Node et pilote GitHub par le
 CLI `gh`, déjà présent sur le runner. Le job reste donc vert même quand le lockfile de la branche
 est cassé, c'est-à-dire précisément quand une review sert.

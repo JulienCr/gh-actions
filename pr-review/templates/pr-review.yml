@@ -43,7 +43,7 @@ jobs:
           && github.event.issue.pull_request
           && github.event.comment.user.login == '__AUTHOR_LOGIN__'
           && contains(github.event.comment.body, '@aristarque review'))
-    runs-on: ubuntu-latest
+    runs-on: __RUNNER__
     # Au niveau du job, pas du workflow. Un run dont le job est écarté par la
     # garde ci-dessus n'entre jamais dans le groupe ; au niveau du workflow il y
     # entrait avant que la garde soit évaluée, donc n'importe quel commentaire

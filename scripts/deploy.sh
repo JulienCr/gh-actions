@@ -12,13 +12,16 @@ GATE_CONTEXT="aristarque/review"
 OP_REF='op://Personal/Ollama/add more/api_key'
 DEFAULT_DOCTRINE=(.github/copilot-instructions.md CLAUDE.md AGENTS.md)
 EXTRA_DOCTRINE=(.github/copilot-code-review-instructions.md)
+HOSTED_RUNNER="ubuntu-latest"
+SELF_HOSTED_LABEL="avolo"
+SELF_HOSTED_RUNNER="[self-hosted, linux, x64, $SELF_HOSTED_LABEL]"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 SKIPS=() DOCTRINES=()
 GATE=0 FORCE=0 DRY=0 RC=0
-PR_URL="" SECRET_STATUS="not checked" GATE_STATUS="not requested"
+PR_URL="" SECRET_STATUS="not checked" GATE_STATUS="not requested" RUNNER=$HOSTED_RUNNER
 
 usage() {
   cat <<USAGE
@@ -64,22 +67,46 @@ yaml_block() { # key items... -> a "key: |" block for the workflow
   printf '            %s\n' "$@"
 }
 
+# Sets RUNNER: the repo's own server when it has one, GitHub's machines otherwise.
+# Hosted minutes are billed on private repos only. A public repo never goes to the
+# server: they are free there, and any outsider's PR would run code on it.
+detect_runner() { # repo
+  local repo=$1 private labels
+  RUNNER=$HOSTED_RUNNER
+  private=$(gh api "repos/$repo" --jq .private) || die "cannot read the visibility of $repo"
+  if [[ $private != true ]]; then
+    info "runner: $RUNNER (public repo, free minutes)"
+    return 0
+  fi
+  if ! labels=$(gh api "repos/$repo/actions/runners" --jq '.runners[].labels[].name' 2>"$TMP/err"); then
+    echo "warning: cannot list the runners of $repo, using $RUNNER ($(head -c 200 "$TMP/err" | tr '\n' ' '))" >&2
+    return 0
+  fi
+  if grep -qxF "$SELF_HOSTED_LABEL" <<<"$labels"; then
+    RUNNER=$SELF_HOSTED_RUNNER
+    info "runner: $RUNNER"
+  else
+    info "runner: $RUNNER, billed: no \"$SELF_HOSTED_LABEL\" runner is registered on this private repo"
+  fi
+}
+
 # A placeholder missing from the template fails the run instead of passing silently.
-render_template() { # author doctrine_file skip_file
-  local author=$1 doctrine_file=$2 skip_file=$3
+render_template() { # author doctrine_file skip_file runner
+  local author=$1 doctrine_file=$2 skip_file=$3 runner=$4
   local tpl="$ROOT/pr-review/templates/pr-review.yml" line
-  local seen_author=0 seen_doctrine=0 seen_skip=0
+  local seen_author=0 seen_doctrine=0 seen_skip=0 seen_runner=0
   [[ -f $tpl ]] || die "template not found: $tpl"
   while IFS= read -r line || [[ -n $line ]]; do
     case $line in
       *"__DOCTRINE__"*) seen_doctrine=1; cat "$doctrine_file" ;;
       *"__SKIP__"*) seen_skip=1; cat "$skip_file" ;;
+      *"__RUNNER__"*) seen_runner=1; printf '%s\n' "${line//__RUNNER__/$runner}" ;;
       *"__AUTHOR_LOGIN__"*) seen_author=1; printf '%s\n' "${line//__AUTHOR_LOGIN__/$author}" ;;
       *) printf '%s\n' "$line" ;;
     esac
   done <"$tpl"
-  ((seen_author && seen_doctrine && seen_skip)) \
-    || die "template placeholder missing (author=$seen_author doctrine=$seen_doctrine skip=$seen_skip)"
+  ((seen_author && seen_doctrine && seen_skip && seen_runner)) \
+    || die "template placeholder missing (author=$seen_author doctrine=$seen_doctrine skip=$seen_skip runner=$seen_runner)"
 }
 
 pr_body() { # path doctrine_note skip_note author
@@ -91,6 +118,7 @@ Ajoute \`$1\` : la review IA des PR (Aristarque), via \`$ACTION_REF@main\`.
 - Seul \`$4\` peut déclencher une review par mention.
 - Doctrine : $2.
 - Fichiers ignorés en plus du socle : $3.
+- Runner : \`$RUNNER\`.
 - Le secret \`OLLAMA_API_KEY\` doit exister sur le dépôt.
 BODY
 }
@@ -178,6 +206,7 @@ summary() { # repo
   echo
   info "summary for $1"
   echo "  PR:     ${PR_URL:-none}"
+  echo "  runner: $RUNNER"
   echo "  secret: $SECRET_STATUS"
   echo "  gate:   $GATE_STATUS"
 }
@@ -219,11 +248,13 @@ deploy_pr_review() { # repo
   fi
   info "doctrine: $doctrine_note"
 
+  detect_runner "$repo"
+
   : >"$TMP/doctrine"
   : >"$TMP/skip"
   if ((${#doctrine_paths[@]})); then yaml_block doctrine "${doctrine_paths[@]}" >"$TMP/doctrine"; fi
   if ((${#SKIPS[@]})); then yaml_block skip "${SKIPS[@]}" >"$TMP/skip"; fi
-  render_template "$author" "$TMP/doctrine" "$TMP/skip" >"$TMP/rendered.yml"
+  render_template "$author" "$TMP/doctrine" "$TMP/skip" "$RUNNER" >"$TMP/rendered.yml"
   if grep -nE '__[A-Z_]+__' "$TMP/rendered.yml"; then
     die "unresolved placeholder in rendered workflow"
   fi
