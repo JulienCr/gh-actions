@@ -20,13 +20,13 @@ describe.skipIf(!live)('modèles par défaut · disponibilité', () => {
     const res = await fetch('https://ollama.com/api/tags');
     expect(res.ok).toBe(true);
     const { models } = (await res.json()) as { models: { name: string }[] };
-    // Le catalogue public nomme les modèles sans le suffixe « :cloud ».
+    // Le catalogue public nomme les modèles sans le suffixe « :cloud » ou « -cloud ».
     const served = new Set(models.map((m) => m.name));
 
     const wanted = defaultModels('ollama', {});
     expect(wanted.length).toBeGreaterThan(0);
     for (const model of wanted) {
-      expect(served, `${model} absent du catalogue Ollama`).toContain(model.replace(/:cloud$/, ''));
+      expect(served, `${model} absent du catalogue Ollama`).toContain(model.replace(/[:-]cloud$/, ''));
     }
   });
 

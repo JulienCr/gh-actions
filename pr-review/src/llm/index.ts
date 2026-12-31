@@ -61,7 +61,7 @@ export const PROVIDERS: Record<string, ProviderSpec> = {
     label: 'Ollama Cloud',
     client: ollamaClient,
     defaultBaseUrl: 'https://ollama.com',
-    defaultModel: 'glm-5.2:cloud',
+    defaultModel: 'glm-5.4:cloud',
     prefixCache: false,
     supportsSeed: true,
   },
@@ -98,8 +98,8 @@ export const isProvider = (value: string): boolean => value in PROVIDERS;
 /**
  * Public pricing, in dollars per million tokens.
  *
- * Retrieved from api-docs.deepseek.com on 2026-09-15. `deepseek-flash` is the
- * recommended name for DeepSeek-V4.1-Flash; the legacy `deepseek-v4-flash` now
+ * Retrieved from api-docs.deepseek.com on 2026-12-31. `deepseek-flash` is the
+ * recommended name for DeepSeek-V4.1-Flash-1214; the legacy `deepseek-v4-flash` now
  * resolves to it, same price. `deepseek-v4-pro` remains distinct, billed
  * separately. Peak hours run 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri only;
  * the rest, weekends included, is half price. This table will age in turn.

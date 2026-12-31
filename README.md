@@ -129,7 +129,7 @@ Seul `pr` est obligatoire.
 | `openai-prefix-cache` | `false` | `true` si cet endpoint cache les préfixes. Sinon ses passes ne sont jamais séquencées. |
 | `github-token` | `${{ github.token }}` | Jeton du CLI `gh`. Le jeton du job suffit, avec `pull-requests: write`. |
 | `provider` | `ollama` | Provider des passes qui n'en désignent pas d'autre : `ollama`, `deepseek`, `openai`. |
-| `model` | `glm-5.2:cloud` | Modèle du provider global, et de la seule passe « régression ». ⚠️ L'écrire **remet les quatre appels dessus** : voir ci-dessous. |
+| `model` | `glm-5.4:cloud` | Modèle du provider global, et de la seule passe « régression ». ⚠️ L'écrire **remet les quatre appels dessus** : voir ci-dessous. |
 | `<passe>-provider` | `''` | Provider d'une passe : `regression`, `doctrine`, `data`, `merge`. |
 | `<passe>-model` | `''` | Modèle d'une passe. |
 | `<passe>-thinking` | `''` | Raisonnement d'une passe. Écrit ici, il **échappe au cran** d'`effort`. |
@@ -212,28 +212,33 @@ supplémentaire au-delà de `pull-requests: write`, déjà requise pour poster.
 ### Le mix par passe
 
 Les quatre appels d'une review ne demandent pas le même modèle. « Régression fonctionnelle » trace
-des appelants et des chemins d'erreur : c'est une recherche, et la valeur de GLM-5.2 y est observée
-sur de vraies PR. « Doctrine du dépôt » applique des règles écrites qu'elle a sous les yeux. La
+des appelants et des chemins d'erreur : c'est une recherche, et la valeur de GLM-5.2 y a été observée
+sur de vraies PR ; GLM-5.4, qui lui succède au même tarif, n'y a pas encore été mesuré. « Doctrine du dépôt » applique des règles écrites qu'elle a sous les yeux. La
 fusion trie une trentaine de puces **sans avoir le code**. Payer les quatre au même tarif revient à
 payer trois fois pour une profondeur dont une seule se sert.
 
-Trois appels sur quatre partent donc sur `deepseek-v4.1-flash:cloud`, **sans rien configurer** :
+Trois appels sur quatre partent donc sur `deepseek-v4.1-flash:1214-cloud`, **sans rien configurer** :
 
 | Appel | Modèle | `thinking` |
 | --- | --- | --- |
-| régression fonctionnelle | `glm-5.2:cloud` | `max` |
-| doctrine du dépôt | `deepseek-v4.1-flash:cloud` | `false` |
-| données et accès | `deepseek-v4.1-flash:cloud` | `high` |
-| fusion | `deepseek-v4.1-flash:cloud` | `low` |
+| régression fonctionnelle | `glm-5.4:cloud` | `max` |
+| doctrine du dépôt | `deepseek-v4.1-flash:1214-cloud` | `false` |
+| données et accès | `deepseek-v4.1-flash:1214-cloud` | `high` |
+| fusion | `deepseek-v4.1-flash:1214-cloud` | `low` |
 
 Doctrine tourne sans raisonnement : en `high`, elle épuisait ses 65 536 tokens de sortie sans
 répondre dans 9 reviews sur 10 mesurées sur avolo-shorts (et `medium` aussi, sur #99), là où le repli
 en `false` aboutissait.
 
 Ollama Cloud facture désormais **au token**, comme DeepSeek, et non plus au temps GPU par niveau
-d'usage. Relevé le 15 septembre 2026 sur ollama.com/pricing, prix par million de tokens : `glm-5.2`
-entrée 1,40 $ / sortie 4,40 $, contre `deepseek-v4.1-flash` entrée 0,15 $ / sortie 0,60 $. Déplacer
+d'usage. Relevé le 31 décembre 2026 sur ollama.com/pricing, prix par million de tokens : `glm-5.4`
+entrée 1,40 $ / sortie 4,40 $ (comme `glm-5.2`), contre `deepseek-v4.1-flash` entrée 0,30 $ / sortie
+1,20 $ de 12:00 à 18:00 UTC en semaine, et moitié prix le reste du temps. Déplacer
 trois appels sur quatre reste largement payant, avec la seule clé Ollama et sans compte à ouvrir.
+
+Le tag DeepSeek est daté exprès : chez Ollama, `deepseek-v4.1-flash:cloud` pointe encore sur une
+version antérieure à celle du 14 décembre 2026. GLM-5.4, lui, ne sait pas couper son raisonnement :
+s'il y épuise sa sortie, il est rejoué en `low`, là où les autres modèles le sont en `false`.
 
 Deux façons de ne pas prendre ce mix : écrire `model:` à la main, ce qui remet les quatre appels
 sur le modèle nommé, ou désigner un `provider:` autre qu'`ollama`, auquel cas le dépôt a pris la
@@ -469,7 +474,7 @@ commit entre le `--dry-run` et le `--replay-merge`, il faut recréer le dump.
 
 ### Pourquoi pas une review agentique
 
-Le runner sort bien le dépôt, et `glm-5.2:cloud` accepte les outils : rien n'empêche techniquement
+Le runner sort bien le dépôt, et `glm-5.4:cloud` accepte les outils : rien n'empêche techniquement
 de donner au modèle un `read_file` et de le laisser chercher au lieu de tout lui envoyer.
 
 L'arithmétique, si. Un aller-retour agentique ne renvoie pas la question, il renvoie tout ce qui

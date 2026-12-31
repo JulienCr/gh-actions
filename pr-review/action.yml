@@ -127,7 +127,7 @@ inputs:
   model:
     description: >-
       Modèle du provider global, et donc de la seule passe « régression » quand
-      le mix s'applique. Laissé vide : glm-5.2:cloud. ⚠️ L'écrire remet les
+      le mix s'applique. Laissé vide : glm-5.4:cloud. ⚠️ L'écrire remet les
       QUATRE appels dessus : envoyer un modèle à un provider qui ne le sert pas
       produirait un 404, pas un compromis, donc un modèle nommé à la main écarte
       le mix entier. Pour n'en changer qu'une passe, « <passe>-model ».

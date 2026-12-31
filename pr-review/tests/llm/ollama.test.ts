@@ -571,6 +571,21 @@ describe('un raisonnement qui ne conclut jamais', () => {
     expect(result.think).toBe('false');
   });
 
+  /** GLM 5.3 et 5.4 ne savent pas couper leur raisonnement : `low` est leur plancher. */
+  it('rejoue GLM-5.4 en « low », faute de pouvoir couper son raisonnement', async () => {
+    queue.push({ status: 200, body: thinkingOnly('sans fin') });
+    queue.push({ status: 200, body: ok('## Trouvailles') });
+    const result = await call({ model: 'glm-5.4:cloud', think: 'max' });
+    expect(lastBody.think).toBe('low');
+    expect(result.think).toBe('low');
+  });
+
+  it('ne rejoue pas GLM-5.4 déjà à son plancher', async () => {
+    queue.push({ status: 200, body: thinkingOnly('sans fin') });
+    await expect(call({ model: 'glm-5.4:cloud', think: 'low' })).rejects.toThrow(LlmError);
+    expect(calls).toBe(1);
+  });
+
   /** Le compte des tokens brûlés : sans lui, l'incident est indiagnosticable. */
   it('dit ce que l’appel perdu a coûté', async () => {
     queue.push({ status: 200, body: thinkingOnly('x'.repeat(4_000)) });

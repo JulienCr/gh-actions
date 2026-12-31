@@ -172,6 +172,15 @@ export const redact = (text: string) => text.replace(/\/\/[^/\s@]+@/g, '//***@')
 const rejectsThinkingValue = (body: string) => /invalid (think|reasoning_effort) value/i.test(body);
 
 /**
+ * Le raisonnement le plus bas que ce modèle accepte.
+ *
+ * GLM raisonne toujours depuis 5.3 : ses niveaux sont `low`, `high` et `max`
+ * (catalogue ollama.com/v1/models, 31 décembre 2026), sans `none`. Lui envoyer
+ * `false` ne couperait rien, et rejouerait au mieux la panne qu'on répare.
+ */
+const leastThinking = (model: string) => (/^glm-5\.[34]\b/i.test(model) ? 'low' : 'false');
+
+/**
  * La reprise et les replis, communs aux providers.
  *
  * Un modèle sans raisonnement explicite reste un modèle utilisable : on rejoue
@@ -189,8 +198,14 @@ export async function withRetries(
     // « false » et non la chaîne vide, qui fait OMETTRE le paramètre : un modèle
     // de raisonnement rejoue alors à son défaut, qui est de raisonner. Rien à
     // rejouer, en revanche, pour qui l'avait déjà coupé.
-    if (error.reasoningExhausted && request.think && !wantsNoThinking(request.think)) {
-      return replay(attempt, request, 'reasoning-exhausted', 'false', error.message);
+    const least = leastThinking(request.model);
+    if (
+      error.reasoningExhausted &&
+      request.think &&
+      !wantsNoThinking(request.think) &&
+      request.think.trim().toLowerCase() !== least
+    ) {
+      return replay(attempt, request, 'reasoning-exhausted', least, error.message);
     }
     if (error.thinkingRejected && request.think) {
       // Un niveau mal orthographié ne coûte que le niveau ; un modèle qui ne
